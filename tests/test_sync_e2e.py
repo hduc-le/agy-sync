@@ -779,3 +779,98 @@ def test_discovery_hydrates_parent_id_from_conversation_parents_when_nesting_dep
     assert disc.sessions[child_cid].parent_conversation_id == root_cid
     assert disc.sessions[child_cid].nesting_depth == 2
 
+
+def test_sync_rewrites_swarm_metadata_uuids_and_paths(isolated_paths: StorePaths) -> None:
+    paths = isolated_paths
+    root_cid, child_cid, _ = _seed_cli_tree(paths)
+    orphan_worker_cid = "99999999-0000-4000-8000-000000000099"
+
+    src_swarm_dir = paths.cli_dir / "brain" / root_cid / ".system_generated" / "swarm"
+    src_swarm_dir.mkdir(parents=True, exist_ok=True)
+    (src_swarm_dir / "swarm.json").write_text(
+        json.dumps({"version": 1, "backend": "local", "swarm_id": root_cid}),
+        encoding="utf-8",
+    )
+    (src_swarm_dir / "members.json").write_text(
+        json.dumps(
+            {
+                "title": "Test Swarm",
+                "members": {
+                    "coordinator": {
+                        "conversation_id": root_cid,
+                        "role": "coordinator",
+                        "killed": False,
+                    },
+                    "worker-a": {
+                        "conversation_id": child_cid,
+                        "role": "worker",
+                        "killed": False,
+                    },
+                    "old-worker": {
+                        "conversation_id": orphan_worker_cid,
+                        "role": "worker",
+                        "killed": True,
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (src_swarm_dir / "board.jsonl").write_text(
+        json.dumps(
+            {
+                "seq": 1,
+                "text": (
+                    f"Artifact at {paths.cli_dir.as_posix()}/brain/{root_cid}/plan.md "
+                    f"for {root_cid}"
+                ),
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    before_src_swarm = snapshot_tree(src_swarm_dir)
+
+    plan = build_sync_plan(paths, Direction.CLI_TO_DESKTOP)
+    res = execute_sync_plan(plan, dry_run=False)
+    assert res.succeeded is True
+    assert res.applied_count == 1
+    assert snapshot_tree(src_swarm_dir) == before_src_swarm
+
+    dst_root = map_cid(root_cid, Direction.CLI_TO_DESKTOP)
+    dst_child = map_cid(child_cid, Direction.CLI_TO_DESKTOP)
+    dst_swarm_dir = paths.app_dir / "brain" / dst_root / ".system_generated" / "swarm"
+
+    swarm_meta = json.loads((dst_swarm_dir / "swarm.json").read_text(encoding="utf-8"))
+    assert swarm_meta["swarm_id"] == dst_root
+
+    members_meta = json.loads((dst_swarm_dir / "members.json").read_text(encoding="utf-8"))
+    assert members_meta["members"]["coordinator"]["conversation_id"] == dst_root
+    assert members_meta["members"]["worker-a"]["conversation_id"] == dst_child
+    assert members_meta["members"]["old-worker"]["conversation_id"] == orphan_worker_cid
+
+    board_text = (dst_swarm_dir / "board.jsonl").read_text(encoding="utf-8")
+    assert f"{paths.app_dir.as_posix()}/brain/{dst_root}/plan.md" in board_text
+    assert root_cid not in board_text
+
+    # Verify back-sync Desktop -> CLI restores original root_cid and child_cid in swarm metadata.
+    with sqlite3.connect(str(paths.app_dir / "conversation_summaries.db")) as conn:
+        conn.execute(
+            "UPDATE conversation_summaries SET step_count = 10, "
+            "last_modified_time = '2026-12-04 12:00:00.000000+00:00' "
+            "WHERE conversation_id = ?",
+            (dst_root,),
+        )
+        conn.commit()
+    back_plan = build_sync_plan(paths, Direction.DESKTOP_TO_CLI)
+    back_res = execute_sync_plan(back_plan, dry_run=False)
+    assert back_res.succeeded is True
+    assert back_res.applied_count == 1
+
+    restored_swarm = json.loads((src_swarm_dir / "swarm.json").read_text(encoding="utf-8"))
+    restored_members = json.loads((src_swarm_dir / "members.json").read_text(encoding="utf-8"))
+    assert restored_swarm["swarm_id"] == root_cid
+    assert restored_members["members"]["coordinator"]["conversation_id"] == root_cid
+    assert restored_members["members"]["worker-a"]["conversation_id"] == child_cid
+

@@ -570,8 +570,82 @@ def _backup_and_transform_conv_db(
         raise
 
 
-def _copy_brain_dir(src_brain: Path, dst_brain: Path) -> int:
-    """Safely copy regular files from src_brain to dst_brain, skipping symlinks/special files."""
+def _apply_text_replacements(content: str, replacements: Mapping[bytes, bytes]) -> str:
+    if not content or not replacements:
+        return content
+    ordered = sorted(
+        (
+            (k.decode("utf-8", errors="ignore"), v.decode("utf-8", errors="ignore"))
+            for k, v in replacements.items()
+        ),
+        key=lambda kv: len(kv[0]),
+        reverse=True,
+    )
+    for old_s, new_s in ordered:
+        if old_s and old_s in content:
+            content = content.replace(old_s, new_s)
+    return content
+
+
+def _rewrite_swarm_file(
+    rel_path: Path,
+    src_file: Path,
+    dst_file: Path,
+    id_map: Mapping[str, str],
+    replacements: Mapping[bytes, bytes],
+) -> int | None:
+    """Rewrite UUIDs in .system_generated/swarm/{swarm.json,members.json,board.jsonl}.
+
+    Returns bytes written if handled, or None to fall back to verbatim copy.
+    """
+    posix_rel = rel_path.as_posix()
+    if posix_rel == ".system_generated/swarm/swarm.json":
+        try:
+            data = json.loads(src_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        swarm_id = data.get("swarm_id")
+        if isinstance(swarm_id, str) and swarm_id in id_map:
+            data["swarm_id"] = id_map[swarm_id]
+        return atomic_write_text(dst_file, json.dumps(data, indent=2) + "\n")
+
+    if posix_rel == ".system_generated/swarm/members.json":
+        try:
+            data = json.loads(src_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        members = data.get("members")
+        if isinstance(members, dict):
+            for info in members.values():
+                if isinstance(info, dict):
+                    cid = info.get("conversation_id")
+                    if isinstance(cid, str) and cid in id_map:
+                        info["conversation_id"] = id_map[cid]
+        return atomic_write_text(dst_file, json.dumps(data, indent=2) + "\n")
+
+    if posix_rel == ".system_generated/swarm/board.jsonl":
+        try:
+            content = src_file.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            return None
+        rewritten = _apply_text_replacements(content, replacements)
+        return atomic_write_text(dst_file, rewritten)
+
+    return None
+
+
+def _copy_brain_dir(
+    src_brain: Path,
+    dst_brain: Path,
+    *,
+    id_map: Mapping[str, str] | None = None,
+    replacements: Mapping[bytes, bytes] | None = None,
+) -> int:
+    """Safely copy regular files from src_brain to dst_brain, rewriting swarm metadata UUIDs."""
     if not src_brain.is_dir():
         return 0
     bytes_written = 0
@@ -587,6 +661,17 @@ def _copy_brain_dir(src_brain: Path, dst_brain: Path) -> int:
             if src_file.is_symlink() or not src_file.is_file():
                 continue
             dst_file = target_root / fname
+            if id_map or replacements:
+                handled = _rewrite_swarm_file(
+                    rel_root / fname,
+                    src_file,
+                    dst_file,
+                    id_map or {},
+                    replacements or {},
+                )
+                if handled is not None:
+                    bytes_written += handled
+                    continue
             shutil.copy2(src_file, dst_file)
             bytes_written += dst_file.stat().st_size
     return bytes_written
@@ -1016,6 +1101,8 @@ def execute_sync_plan(
                 total_bytes += _copy_brain_dir(
                     src_dir / "brain" / src_cid,
                     dst_dir / "brain" / dst_cid,
+                    id_map=action.id_map,
+                    replacements=replacements,
                 )
                 total_bytes += _sync_annotations_file(
                     src_store_dir=src_dir,
