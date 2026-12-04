@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import base64
 import json
 import os
 import shutil
@@ -591,8 +590,17 @@ def _upsert_summary_db(
                 uris.insert(0, action.target_folder_uri)
             ws_json = json.dumps(uris)
 
-            last_mod = session.last_modified_time or now_iso
-            last_user = session.last_user_input_time or last_mod
+            last_mod = (
+                session.last_modified_time
+                if session.last_modified_time and not session.last_modified_time.startswith("0001")
+                else now_iso
+            )
+            last_user = (
+                session.last_user_input_time
+                if session.last_user_input_time
+                and not session.last_user_input_time.startswith("0001")
+                else last_mod
+            )
             title = action.title if is_root else session.title
 
             conn.execute(
@@ -728,22 +736,78 @@ def _rpc_post_json(daemon: DaemonInfo, endpoint: str, payload: dict[str, object]
         raise RuntimeError(f"RPC {endpoint} failed: {exc}") from exc
 
 
+def _to_rfc3339(ts_str: str) -> str:
+    """Convert SQLite timestamp to strict RFC3339 UTC string for language_server RPCs."""
+    now_rfc = datetime.now(tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    if not ts_str or not isinstance(ts_str, str):
+        return now_rfc
+    ts = ts_str.strip()
+    if not ts or ts.startswith("0001"):
+        return now_rfc
+    if " " in ts and "T" not in ts:
+        parts = ts.split(" ", 1)
+        ts = f"{parts[0]}T{parts[1]}"
+    if ts.endswith("+00:00") or ts.endswith("-00:00"):
+        ts = f"{ts[:-6]}Z"
+    elif not ts.endswith("Z") and "+" not in ts[10:] and "-" not in ts[10:]:
+        ts = f"{ts}Z"
+    return ts
+
+
 def _register_via_live_rpc(
     daemon: DaemonInfo,
     action: SyncAction,
-    raw_summaries: Mapping[str, bytes],
 ) -> None:
     time.sleep(0.5)
+    root_dst_cid = action.id_map[action.source_tree.root.session_id]
     for session in action.source_tree.all_sessions():
         dst_cid = action.id_map[session.session_id]
         is_root = session.session_id == action.source_tree.root.session_id
+        title = action.title if is_root else session.title
+        rfc_last_mod = _to_rfc3339(session.last_modified_time)
+        rfc_last_input = _to_rfc3339(session.last_user_input_time or session.last_modified_time)
+
+        uris = list(session.workspace_uris)
+        if action.target_folder_uri and action.target_folder_uri not in uris:
+            uris.insert(0, action.target_folder_uri)
+        ws_entry_uri = action.target_folder_uri or (uris[0] if uris else "")
+
+        traj_meta: dict[str, object] = {
+            "initializationStateId": dst_cid,
+            "rootConversationId": root_dst_cid,
+            "workspaceUris": uris if uris else ([ws_entry_uri] if ws_entry_uri else []),
+            "projectId": action.target_project_id,
+        }
+        if session.parent_conversation_id and session.parent_conversation_id in action.id_map:
+            traj_meta["parentConversationId"] = action.id_map[session.parent_conversation_id]
+
+        summary_payload: dict[str, object] = {
+            "summary": title,
+            "stepCount": session.step_count,
+            "lastModifiedTime": rfc_last_mod,
+            "status": "CASCADE_RUN_STATUS_IDLE",
+            "createdTime": rfc_last_mod,
+            "source": "CORTEX_TRAJECTORY_SOURCE_UNSPECIFIED",
+            "workspaces": (
+                [
+                    {
+                        "workspaceFolderAbsoluteUri": ws_entry_uri,
+                        "gitRootAbsoluteUri": ws_entry_uri,
+                    }
+                ]
+                if ws_entry_uri
+                else []
+            ),
+            "lastUserInputTime": rfc_last_input,
+            "lastUserInputStepIndex": max(0, int(session.last_user_input_step_index)),
+            "annotations": {"title": title},
+            "trajectoryMetadata": traj_meta,
+            "trajectoryType": "CORTEX_TRAJECTORY_TYPE_CASCADE",
+        }
         _rpc_post_json(
             daemon,
             "/exa.language_server_pb.LanguageServerService/JetboxWriteSummary",
-            {
-                "conversationId": dst_cid,
-                "rawSummary": base64.b64encode(raw_summaries[dst_cid]).decode("ascii"),
-            },
+            {"cascadeId": dst_cid, "summary": summary_payload},
         )
         if is_root and action.title:
             _rpc_post_json(
@@ -752,6 +816,7 @@ def _register_via_live_rpc(
                 {
                     "cascadeId": dst_cid,
                     "annotations": {"title": action.title},
+                    "mergeAnnotations": True,
                 },
             )
 
@@ -892,7 +957,7 @@ def execute_sync_plan(
                 active = plan.daemon_status.active_daemons(StoreKind.DESKTOP)
                 if not active:
                     raise RuntimeError("No active Desktop daemon found for --live-rpc")
-                _register_via_live_rpc(active[0], action, raw_summaries)
+                _register_via_live_rpc(active[0], action)
             else:
                 _upsert_summary_db(
                     dst_store_dir=dst_dir,

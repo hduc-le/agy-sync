@@ -663,7 +663,7 @@ def _scan_store_daemons(store_dir: Path, store: StoreKind) -> tuple[DaemonInfo, 
         return ()
 
     hub_files = sorted(
-        daemon_dir.glob("hub_*.json"),
+        [*daemon_dir.glob("hub_*.json"), *daemon_dir.glob("ls_*.json")],
         key=lambda p: p.stat().st_mtime_ns if p.exists() else 0,
         reverse=True,
     )

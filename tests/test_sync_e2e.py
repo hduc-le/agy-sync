@@ -623,9 +623,29 @@ def test_daemon_guardrails_block_live_and_support_live_rpc(isolated_paths: Store
         rpc_res = execute_sync_plan(plan_desk, dry_run=False, live_rpc=True)
         assert rpc_res.succeeded is True
         assert rpc_res.applied_count == 1
-        assert any(path.endswith("/JetboxWriteSummary") for path, _ in rpc_calls)
-        assert any(path.endswith("/UpdateConversationAnnotations") for path, _ in rpc_calls)
+        write_calls = [body for path, body in rpc_calls if path.endswith("/JetboxWriteSummary")]
+        ann_calls = [
+            body for path, body in rpc_calls if path.endswith("/UpdateConversationAnnotations")
+        ]
+        assert len(write_calls) >= 1
+        assert "cascadeId" in write_calls[0]
+        assert isinstance(write_calls[0].get("summary"), dict)
+        assert write_calls[0]["summary"]["source"] == "CORTEX_TRAJECTORY_SOURCE_UNSPECIFIED"
+        assert len(ann_calls) == 1
+        assert ann_calls[0].get("mergeAnnotations") is True
         assert not (paths.app_dir / "agyhub_summaries_proto.pb").exists()
+
+        # Verify SSH-Remote daemon file naming (ls_<hash>.json) is also detected.
+        (desk_daemon_dir / f"hub_{port}.json").unlink()
+        (desk_daemon_dir / "ls_14b5b8b4e06bc747.json").write_text(
+            json.dumps({"pid": os.getpid(), "httpPort": port, "csrfToken": "tok-ssh"}),
+            encoding="utf-8",
+        )
+        plan_ssh_desk = build_sync_plan(paths, Direction.CLI_TO_DESKTOP, force=True)
+        assert plan_ssh_desk.daemon_status.desktop_running is True
+        blocked_ssh = execute_sync_plan(plan_ssh_desk, dry_run=False, live_rpc=False)
+        assert blocked_ssh.succeeded is False
+        assert blocked_ssh.blocked_reason is not None
     finally:
         server.shutdown()
         server.server_close()
