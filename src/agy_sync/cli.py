@@ -28,7 +28,7 @@ from agy_sync.models import (
 )
 from agy_sync.sync_engine import build_sync_plan, execute_sync_plan
 
-_SUBCOMMANDS = frozenset({"status", "projects", "plan", "sync"})
+_SUBCOMMANDS = frozenset({"status", "projects", "plan", "sync", "tui"})
 
 
 def _add_path_args(parser: argparse.ArgumentParser) -> None:
@@ -160,6 +160,25 @@ def _build_parser() -> argparse.ArgumentParser:
         "--no-backup",
         action="store_true",
         help="Skip pre-write snapshots of target index databases and proto caches",
+    )
+
+    p_tui = subparsers.add_parser(
+        "tui",
+        help="Launch the interactive Terminal UI (dry-run by default)",
+    )
+    _add_path_args(p_tui)
+    p_tui.add_argument(
+        "-d",
+        "--direction",
+        choices=[d.value for d in Direction],
+        default=Direction.BIDIRECTIONAL.value,
+        help="Initial sync direction (default: both)",
+    )
+    p_tui.add_argument(
+        "-p",
+        "--project",
+        default=None,
+        help="Initial target Desktop project ID or name override for cli-to-desktop",
     )
 
     return parser
@@ -481,11 +500,21 @@ def _cmd_sync(args: argparse.Namespace) -> int:
     return 0 if result.succeeded else 1
 
 
+def _cmd_tui(args: argparse.Namespace) -> int:
+    from agy_sync.tui import run_tui
+
+    paths = _resolve_paths(args)
+    direction = Direction(args.direction)
+    return run_tui(paths, direction=direction, project_override=args.project)
+
+
 def _normalize_argv(argv: Sequence[str]) -> list[str]:
-    """Allow top-level dry-run shorthand (e.g. `agy-sync --dry-run`) to route to `sync`."""
+    """Route bare interactive runs to TUI, non-TTY bare runs to help, and flag shorthand to sync."""
     args_list = list(argv)
     if not args_list:
-        return ["plan"]
+        if sys.stdin.isatty() and sys.stdout.isatty():
+            return ["tui"]
+        return []
     first = args_list[0]
     if first in _SUBCOMMANDS or first in ("-h", "--help", "--version"):
         return args_list
@@ -507,6 +536,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _cmd_plan(args)
         if args.command == "sync":
             return _cmd_sync(args)
+        if args.command == "tui":
+            return _cmd_tui(args)
         parser.print_help()
         return 0
     except ValueError as exc:

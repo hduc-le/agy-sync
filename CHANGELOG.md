@@ -2,6 +2,15 @@
 
 All notable changes to `agy-sync` are documented in this file.
 
+## [0.3.0] - 2026-12-04
+
+### Added
+- Zero-dependency interactive Terminal UI (`agy-sync tui`, and automatic launch when running bare `agy-sync` in an interactive TTY) supporting macOS, Linux/SSH, and Windows.
+- Clean 3-module TUI architecture (`tui_state.py`, `tui_render.py`, `tui.py`) with Unicode/Vietnamese/CJK display-width alignment, `NO_COLOR` support, adaptive split/stacked layouts (80x24 and wide terminals), and `SIGWINCH` live resizing.
+- Interactive session browser with multi-select (`Space` / `a`), direction tabs (`1`/`2`/`3`), status filter cycling (`f`), live search (`/`), and detailed Inspector pane showing full title, UUIDs, subagent count, workspace URIs, target project, reason, and warnings.
+- Centered modals for Desktop Project Picker (`p`), read-only Dry-Run Preview (`d` / `Enter`), Apply Confirmation (`x`) with safety toggles (`[l]` Live RPC auto-defaulted when Desktop daemon is running, `[w]` Allow Live CLI, `[F]` Force overwrite, `[b]` Pre-write backup), Sync Result Summary, and Help (`?`).
+- Strict selected-action execution filtering so bidirectional selections apply only the exact `(direction, source_session_id)` sessions chosen by the user.
+
 ## [0.2.0] - 2026-12-04
 
 ### Added
