@@ -194,6 +194,7 @@ def _serialize_action(action: SyncAction) -> dict[str, Any]:
         "descendant_count": len(action.source_tree.descendants),
         "target_project_id": action.target_project_id,
         "target_project_name": action.target_project_name,
+        "is_back_sync": action.is_back_sync,
         "reason": action.reason,
         "warnings": list(action.warnings),
     }
@@ -238,6 +239,7 @@ def _serialize_result(result: SyncResult) -> dict[str, Any]:
                 "source_session_id": o.action.source_session_id,
                 "target_session_id": o.action.target_session_id,
                 "kind": o.action.kind.value,
+                "is_back_sync": o.action.is_back_sync,
                 "applied": o.applied,
                 "success": o.success,
                 "bytes_written": o.bytes_written,
@@ -287,11 +289,16 @@ def _print_plan(plan: SyncPlan, *, dry_run: bool) -> None:
         title_short = action.title.replace("\n", " ")[:60]
         src_short = action.source_session_id[:8]
         dst_short = action.target_session_id[:8]
+        back_sync_str = " [back-sync]" if action.is_back_sync else ""
         print(
-            f"  [{tag:10s}] {arrow:14s} {src_short} -> {dst_short} "
+            f"  [{tag:10s}] {arrow:14s} {src_short} -> {dst_short}{back_sync_str} "
             f"steps={action.source_tree.root.step_count}{desc_str}{proj_str} | {title_short}"
         )
-        if action.kind in (ActionKind.CONFLICT, ActionKind.SKIP) or action.warnings:
+        if (
+            action.kind in (ActionKind.CONFLICT, ActionKind.SKIP)
+            or (action.is_back_sync and action.needs_write)
+            or action.warnings
+        ):
             print(f"               reason: {action.reason}")
             for w in action.warnings:
                 print(f"               warning: {w}")

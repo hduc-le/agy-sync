@@ -231,6 +231,7 @@ class SyncAction:
     target_project_name: str = ""
     target_folder_uri: str = ""
     warnings: tuple[str, ...] = ()
+    is_back_sync: bool = False
 
     @property
     def needs_write(self) -> bool:

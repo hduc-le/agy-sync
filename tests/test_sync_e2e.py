@@ -512,8 +512,11 @@ def test_anti_loop_idempotency_stateless_update_and_conflict(isolated_paths: Sto
     plan2 = build_sync_plan(paths, Direction.BIDIRECTIONAL)
     assert plan2.create_count == 0
     assert plan2.update_count == 0
-    assert plan2.up_to_date_count == 2
-    assert any("mirror_skip" in a.reason for a in plan2.actions if a.kind is ActionKind.SKIP)
+    assert plan2.conflict_count == 0
+    assert plan2.up_to_date_count == 4
+    back_sync_actions = [a for a in plan2.actions if a.is_back_sync]
+    assert len(back_sync_actions) == 2
+    assert all(a.kind is ActionKind.UP_TO_DATE for a in back_sync_actions)
 
     state_file = paths.resolved_state_file()
     assert state_file.is_file()
@@ -522,7 +525,9 @@ def test_anti_loop_idempotency_stateless_update_and_conflict(isolated_paths: Sto
     plan_stateless = build_sync_plan(paths, Direction.BIDIRECTIONAL)
     assert plan_stateless.create_count == 0
     assert plan_stateless.update_count == 0
-    assert plan_stateless.up_to_date_count == 2
+    assert plan_stateless.conflict_count == 0
+    assert plan_stateless.up_to_date_count == 4
+    assert sum(1 for a in plan_stateless.actions if a.is_back_sync) == 2
 
     with sqlite3.connect(str(paths.cli_dir / "conversation_summaries.db")) as conn:
         conn.execute(
@@ -569,10 +574,16 @@ def test_anti_loop_idempotency_stateless_update_and_conflict(isolated_paths: Sto
     assert plan_conflict.has_changes is False
 
     plan_force = build_sync_plan(paths, Direction.CLI_TO_DESKTOP, force=True)
-    assert plan_force.update_count == 1
+    assert plan_force.update_count == 2
+    fwd_updates = [
+        a for a in plan_force.actions if a.kind is ActionKind.UPDATE and not a.is_back_sync
+    ]
+    back_updates = [a for a in plan_force.actions if a.kind is ActionKind.UPDATE and a.is_back_sync]
+    assert len(fwd_updates) == 1
+    assert len(back_updates) == 1
     res_force = execute_sync_plan(plan_force, dry_run=False)
     assert res_force.succeeded is True
-    assert res_force.applied_count == 1
+    assert res_force.applied_count == 2
     cli_cids = set(discover_store_sessions(paths.cli_dir, StoreKind.CLI).sessions.keys())
     assert map_cid(desk_cid, Direction.DESKTOP_TO_CLI) in cli_cids
 

@@ -44,6 +44,7 @@ class LedgerRecord:
     mirror_step_count: int
     mirror_last_modified_time: str
     synced_at: str
+    mirror_mtime_ns: int = 0
 
     @property
     def key(self) -> str:
@@ -92,6 +93,7 @@ class SyncLedger:
                     mirror_step_count=int(val.get("mirror_step_count") or 0),
                     mirror_last_modified_time=str(val.get("mirror_last_modified_time") or ""),
                     synced_at=str(val.get("synced_at") or ""),
+                    mirror_mtime_ns=int(val.get("mirror_mtime_ns") or 0),
                 )
             except (KeyError, TypeError, ValueError):
                 continue
@@ -112,6 +114,7 @@ class SyncLedger:
         mirror_cid: str,
         tree_root_origin_cid: str,
         target_project_id: str,
+        mirror_mtime_ns: int = 0,
     ) -> LedgerRecord:
         rec = LedgerRecord(
             origin_store=origin.store.value,
@@ -126,7 +129,65 @@ class SyncLedger:
             mirror_step_count=origin.step_count,
             mirror_last_modified_time=origin.last_modified_time,
             synced_at=datetime.now(tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            mirror_mtime_ns=mirror_mtime_ns,
         )
+        self._records[rec.key] = rec
+        self._by_mirror[(rec.mirror_store, rec.mirror_cid)] = rec
+        return rec
+
+    def record_back_sync(
+        self,
+        *,
+        mirror: SessionSummary,
+        origin_store: StoreKind,
+        origin_cid: str,
+        origin_mtime_ns: int,
+        tree_root_origin_cid: str,
+        target_project_id: str,
+    ) -> LedgerRecord:
+        """Update an existing origin<->mirror record in place after a back-sync.
+
+        If no prior record exists (e.g. stateless forced back-sync after state.json was
+        deleted), records the pair with the canonical origin->mirror orientation so future
+        forward and back syncs stay consistent without reversed duplicates.
+        """
+        existing = self.get_by_mirror(mirror.store, mirror.session_id)
+        if (
+            existing is not None
+            and existing.origin_store == origin_store.value
+            and existing.origin_cid == origin_cid
+        ):
+            rec = LedgerRecord(
+                origin_store=existing.origin_store,
+                origin_cid=existing.origin_cid,
+                mirror_store=existing.mirror_store,
+                mirror_cid=existing.mirror_cid,
+                tree_root_origin_cid=existing.tree_root_origin_cid,
+                target_project_id=existing.target_project_id or target_project_id,
+                source_step_count=mirror.step_count,
+                source_last_modified_time=mirror.last_modified_time,
+                source_mtime_ns=origin_mtime_ns,
+                mirror_step_count=mirror.step_count,
+                mirror_last_modified_time=mirror.last_modified_time,
+                synced_at=datetime.now(tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                mirror_mtime_ns=mirror.db_mtime_ns,
+            )
+        else:
+            rec = LedgerRecord(
+                origin_store=origin_store.value,
+                origin_cid=origin_cid,
+                mirror_store=mirror.store.value,
+                mirror_cid=mirror.session_id,
+                tree_root_origin_cid=tree_root_origin_cid,
+                target_project_id=target_project_id,
+                source_step_count=mirror.step_count,
+                source_last_modified_time=mirror.last_modified_time,
+                source_mtime_ns=origin_mtime_ns,
+                mirror_step_count=mirror.step_count,
+                mirror_last_modified_time=mirror.last_modified_time,
+                synced_at=datetime.now(tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                mirror_mtime_ns=mirror.db_mtime_ns,
+            )
         self._records[rec.key] = rec
         self._by_mirror[(rec.mirror_store, rec.mirror_cid)] = rec
         return rec
@@ -149,10 +210,282 @@ def build_reverse_mirror_map(dst_cids: Iterable[str], direction: Direction) -> d
     return {map_cid(dst_cid, rev): dst_cid for dst_cid in dst_cids}
 
 
+def resolve_tree_id_map(
+    tree: SessionTree,
+    direction: Direction,
+    *,
+    reverse_mirrors: Mapping[str, str],
+    ledger: SyncLedger,
+) -> tuple[dict[str, str], bool]:
+    """Resolve source->target UUID mapping for every node in a SessionTree.
+
+    Returns (id_map, is_back_sync), where is_back_sync is True when tree.root is a known
+    mirror of a target-store origin (via ledger or stateless reverse-map). Known mirror
+    nodes always map back to their exact target-store UUID; brand-new nodes map via
+    deterministic UUID5.
+    """
+    src_store = direction.source_store
+    dst_store = direction.target_store
+    root = tree.root
+
+    root_mirror_rec = ledger.get_by_mirror(src_store, root.session_id)
+    is_back_sync = (
+        root_mirror_rec is not None and root_mirror_rec.origin_store == dst_store.value
+    ) or root.session_id in reverse_mirrors
+
+    id_map: dict[str, str] = {}
+    for session in tree.all_sessions():
+        cid = session.session_id
+        mirror_rec = ledger.get_by_mirror(src_store, cid)
+        if mirror_rec is not None and mirror_rec.origin_store == dst_store.value:
+            id_map[cid] = mirror_rec.origin_cid
+            continue
+        origin_rec = ledger.get_by_origin(src_store, cid)
+        if origin_rec is not None and origin_rec.mirror_store == dst_store.value:
+            id_map[cid] = origin_rec.mirror_cid
+            continue
+        stateless_origin = reverse_mirrors.get(cid)
+        if stateless_origin is not None:
+            id_map[cid] = stateless_origin
+            continue
+        id_map[cid] = map_cid(cid, direction)
+
+    return id_map, is_back_sync
+
+
+def _parse_iso_dt(ts: str) -> datetime | None:
+    text = ts.strip()
+    if not text or text.startswith("0001"):
+        return None
+    normalized = text.replace(" ", "T")
+    if normalized.endswith("Z"):
+        normalized = normalized[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(normalized)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except ValueError:
+        return None
+
+
+def _is_untouched_db_fallback(session: SessionSummary, recorded_mtime_ns: int) -> bool:
+    return (
+        bool(session.extra.get("from_db_fallback"))
+        and recorded_mtime_ns > 0
+        and session.db_mtime_ns == recorded_mtime_ns
+    )
+
+
+def _changed_since_watermark(
+    session: SessionSummary,
+    recorded_step_count: int,
+    recorded_last_modified_time: str,
+    recorded_mtime_ns: int = 0,
+) -> bool:
+    if _is_untouched_db_fallback(session, recorded_mtime_ns):
+        return False
+    if session.step_count > recorded_step_count:
+        return True
+    if session.last_modified_time and recorded_last_modified_time:
+        cur_dt = _parse_iso_dt(session.last_modified_time)
+        rec_dt = _parse_iso_dt(recorded_last_modified_time)
+        if cur_dt is not None and rec_dt is not None:
+            return cur_dt > rec_dt
+        return session.last_modified_time > recorded_last_modified_time
+    return False
+
+
 def _node_is_newer(src: SessionSummary, dst: SessionSummary) -> bool:
     if src.step_count > dst.step_count:
         return True
     return src.last_modified_ms > dst.last_modified_ms
+
+
+def _has_unmapped_dst_child(
+    dst_sessions: Mapping[str, SessionSummary],
+    mapped_dst_cids: set[str],
+) -> bool:
+    return any(
+        dst_s.parent_conversation_id in mapped_dst_cids and dst_s.session_id not in mapped_dst_cids
+        for dst_s in dst_sessions.values()
+    )
+
+
+def _classify_back_sync(
+    tree: SessionTree,
+    direction: Direction,
+    *,
+    dst_sessions: Mapping[str, SessionSummary],
+    id_map: Mapping[str, str],
+    ledger: SyncLedger,
+    ledger_mirror: LedgerRecord | None,
+    origin_cid: str,
+    force: bool,
+) -> tuple[ActionKind, str, tuple[str, ...]]:
+    root = tree.root
+    src_store = direction.source_store
+    dst_store = direction.target_store
+    existing_origin = dst_sessions.get(origin_cid)
+
+    if existing_origin is None:
+        return (
+            ActionKind.CREATE,
+            f"back-sync restore: mirror {src_store.value}:{root.session_id} -> "
+            f"missing origin {dst_store.value}:{origin_cid}",
+            (),
+        )
+
+    if ledger_mirror is not None and _is_untouched_db_fallback(root, ledger_mirror.mirror_mtime_ns):
+        mirror_changed = False
+    else:
+        mirror_changed = _node_is_newer(root, existing_origin)
+        if not mirror_changed and ledger_mirror is not None:
+            mirror_changed = _changed_since_watermark(
+                root,
+                ledger_mirror.mirror_step_count,
+                ledger_mirror.mirror_last_modified_time,
+                ledger_mirror.mirror_mtime_ns,
+            )
+
+    if not mirror_changed:
+        for desc in tree.descendants:
+            desc_dst = dst_sessions.get(id_map[desc.session_id])
+            if desc_dst is None:
+                mirror_changed = True
+                break
+            desc_mirror_rec = ledger.get_by_mirror(src_store, desc.session_id)
+            if desc_mirror_rec is not None and _is_untouched_db_fallback(
+                desc, desc_mirror_rec.mirror_mtime_ns
+            ):
+                continue
+            if _node_is_newer(desc, desc_dst):
+                mirror_changed = True
+                break
+            if desc_mirror_rec is not None and _changed_since_watermark(
+                desc,
+                desc_mirror_rec.mirror_step_count,
+                desc_mirror_rec.mirror_last_modified_time,
+                desc_mirror_rec.mirror_mtime_ns,
+            ):
+                mirror_changed = True
+                break
+            desc_origin_rec = ledger.get_by_origin(src_store, desc.session_id)
+            if desc_origin_rec is not None and _changed_since_watermark(
+                desc,
+                desc_origin_rec.source_step_count,
+                desc_origin_rec.source_last_modified_time,
+                desc_origin_rec.source_mtime_ns,
+            ):
+                mirror_changed = True
+                break
+
+    if ledger_mirror is None:
+        if not mirror_changed:
+            if force:
+                return (
+                    ActionKind.UPDATE,
+                    f"forced stateless back-sync: mirror {src_store.value}:{root.session_id} -> "
+                    f"origin {dst_store.value}:{origin_cid}",
+                    (
+                        "no ledger watermark exists to prove origin is untouched; "
+                        "overwriting due to --force",
+                    ),
+                )
+            return (
+                ActionKind.UP_TO_DATE,
+                f"back-sync up to date: reverse-mapped mirror of {dst_store.value}:{origin_cid}",
+                (),
+            )
+        if force:
+            return (
+                ActionKind.UPDATE,
+                f"forced stateless back-sync: mirror {src_store.value}:{root.session_id} -> "
+                f"origin {dst_store.value}:{origin_cid}",
+                (
+                    "no ledger watermark exists to prove origin is untouched; "
+                    "overwriting due to --force",
+                ),
+            )
+        return (
+            ActionKind.CONFLICT,
+            f"back-sync blocked: no ledger watermark to prove origin "
+            f"{dst_store.value}:{origin_cid} is untouched",
+            ("state.json has no watermark for this pair; re-run with --force to overwrite origin",),
+        )
+
+    origin_changed = _changed_since_watermark(
+        existing_origin,
+        ledger_mirror.source_step_count,
+        ledger_mirror.source_last_modified_time,
+        ledger_mirror.source_mtime_ns,
+    )
+    if not origin_changed:
+        for desc in tree.descendants:
+            desc_dst = dst_sessions.get(id_map[desc.session_id])
+            if desc_dst is None:
+                continue
+            desc_mirror_rec = ledger.get_by_mirror(src_store, desc.session_id)
+            if desc_mirror_rec is not None and _changed_since_watermark(
+                desc_dst,
+                desc_mirror_rec.source_step_count,
+                desc_mirror_rec.source_last_modified_time,
+                desc_mirror_rec.source_mtime_ns,
+            ):
+                origin_changed = True
+                break
+            desc_origin_rec = ledger.get_by_origin(src_store, desc.session_id)
+            if desc_origin_rec is not None and _changed_since_watermark(
+                desc_dst,
+                desc_origin_rec.mirror_step_count,
+                desc_origin_rec.mirror_last_modified_time,
+                desc_origin_rec.mirror_mtime_ns,
+            ):
+                origin_changed = True
+                break
+    if not origin_changed and _has_unmapped_dst_child(dst_sessions, set(id_map.values())):
+        origin_changed = True
+
+    if not mirror_changed:
+        if force:
+            if origin_changed:
+                return (
+                    ActionKind.UPDATE,
+                    f"forced back-sync overwrite of modified origin {dst_store.value}:{origin_cid}",
+                    ("origin had independent edits; overwriting due to --force",),
+                )
+            return (
+                ActionKind.UPDATE,
+                f"forced back-sync: mirror {src_store.value}:{root.session_id} -> "
+                f"origin {dst_store.value}:{origin_cid}",
+                (),
+            )
+        return (
+            ActionKind.UP_TO_DATE,
+            f"back-sync up to date: mirror of {dst_store.value}:{origin_cid}",
+            (),
+        )
+
+    if not origin_changed:
+        return (
+            ActionKind.UPDATE,
+            f"back-sync fast-forward: mirror {src_store.value}:{root.session_id} -> "
+            f"origin {dst_store.value}:{origin_cid}",
+            (),
+        )
+
+    if force:
+        return (
+            ActionKind.UPDATE,
+            f"forced back-sync overwrite of diverged origin {dst_store.value}:{origin_cid}",
+            ("both origin and mirror have independent edits; overwriting origin due to --force",),
+        )
+    return (
+        ActionKind.CONFLICT,
+        f"diverged: both origin {dst_store.value}:{origin_cid} and mirror "
+        f"{src_store.value}:{root.session_id} modified since last sync",
+        ("re-run with --force to overwrite origin with mirror",),
+    )
 
 
 def classify_tree(
@@ -162,38 +495,45 @@ def classify_tree(
     dst_sessions: Mapping[str, SessionSummary],
     reverse_mirrors: Mapping[str, str],
     ledger: SyncLedger,
+    id_map: Mapping[str, str] | None = None,
     force: bool = False,
 ) -> tuple[ActionKind, str, tuple[str, ...]]:
     """Classify a candidate source root SessionTree for syncing in a single direction."""
     root = tree.root
     src_store = direction.source_store
     dst_store = direction.target_store
-    warnings: list[str] = []
 
-    ledger_mirror = ledger.get_by_mirror(src_store, root.session_id)
-    if ledger_mirror is not None:
-        if root.step_count > ledger_mirror.mirror_step_count:
-            warnings.append(
-                f"mirror {root.session_id} has {root.step_count} steps vs recorded "
-                f"{ledger_mirror.mirror_step_count}; edit origin {ledger_mirror.origin_store}:"
-                f"{ledger_mirror.origin_cid} instead"
-            )
-        origin_ref = f"{ledger_mirror.origin_store}:{ledger_mirror.origin_cid}"
-        return (
-            ActionKind.SKIP,
-            f"mirror_skip: synced mirror of {origin_ref}",
-            tuple(warnings),
+    if id_map is None:
+        resolved_map, is_back_sync = resolve_tree_id_map(
+            tree,
+            direction,
+            reverse_mirrors=reverse_mirrors,
+            ledger=ledger,
+        )
+    else:
+        resolved_map = id_map
+        root_mirror_rec = ledger.get_by_mirror(src_store, root.session_id)
+        is_back_sync = (
+            root_mirror_rec is not None and root_mirror_rec.origin_store == dst_store.value
+        ) or root.session_id in reverse_mirrors
+
+    if is_back_sync:
+        ledger_mirror = ledger.get_by_mirror(src_store, root.session_id)
+        if ledger_mirror is not None and ledger_mirror.origin_store != dst_store.value:
+            ledger_mirror = None
+        origin_cid = resolved_map[root.session_id]
+        return _classify_back_sync(
+            tree,
+            direction,
+            dst_sessions=dst_sessions,
+            id_map=resolved_map,
+            ledger=ledger,
+            ledger_mirror=ledger_mirror,
+            origin_cid=origin_cid,
+            force=force,
         )
 
-    stateless_origin = reverse_mirrors.get(root.session_id)
-    if stateless_origin is not None:
-        return (
-            ActionKind.SKIP,
-            f"mirror_skip: reverse-mapped mirror of {dst_store.value}:{stateless_origin}",
-            (),
-        )
-
-    dst_cid = map_cid(root.session_id, direction)
+    dst_cid = resolved_map[root.session_id]
     existing_dst = dst_sessions.get(dst_cid)
     if existing_dst is None:
         return ActionKind.CREATE, "new session", ()
@@ -202,24 +542,49 @@ def classify_tree(
     source_changed = _node_is_newer(root, existing_dst)
     if not source_changed:
         for desc in tree.descendants:
-            desc_dst_cid = map_cid(desc.session_id, direction)
-            desc_dst = dst_sessions.get(desc_dst_cid)
+            desc_dst = dst_sessions.get(resolved_map[desc.session_id])
             if desc_dst is None or _node_is_newer(desc, desc_dst):
                 source_changed = True
                 break
 
     if origin_rec is not None:
-        dst_diverged = existing_dst.step_count > origin_rec.mirror_step_count or (
-            bool(existing_dst.last_modified_time)
-            and bool(origin_rec.mirror_last_modified_time)
-            and existing_dst.last_modified_time > origin_rec.mirror_last_modified_time
+        dst_diverged = _changed_since_watermark(
+            existing_dst,
+            origin_rec.mirror_step_count,
+            origin_rec.mirror_last_modified_time,
+            origin_rec.mirror_mtime_ns,
         )
+        if not dst_diverged:
+            for desc in tree.descendants:
+                desc_dst = dst_sessions.get(resolved_map[desc.session_id])
+                if desc_dst is None:
+                    continue
+                desc_origin_rec = ledger.get_by_origin(src_store, desc.session_id)
+                if desc_origin_rec is not None and _changed_since_watermark(
+                    desc_dst,
+                    desc_origin_rec.mirror_step_count,
+                    desc_origin_rec.mirror_last_modified_time,
+                    desc_origin_rec.mirror_mtime_ns,
+                ):
+                    dst_diverged = True
+                    break
+                desc_mirror_rec = ledger.get_by_mirror(src_store, desc.session_id)
+                if desc_mirror_rec is not None and _changed_since_watermark(
+                    desc_dst,
+                    desc_mirror_rec.source_step_count,
+                    desc_mirror_rec.source_last_modified_time,
+                    desc_mirror_rec.source_mtime_ns,
+                ):
+                    dst_diverged = True
+                    break
+        if not dst_diverged and _has_unmapped_dst_child(dst_sessions, set(resolved_map.values())):
+            dst_diverged = True
+
         src_changed_since_sync = (
-            root.step_count > origin_rec.source_step_count
-            or (
-                bool(root.last_modified_time)
-                and bool(origin_rec.source_last_modified_time)
-                and root.last_modified_time > origin_rec.source_last_modified_time
+            _changed_since_watermark(
+                root,
+                origin_rec.source_step_count,
+                origin_rec.source_last_modified_time,
             )
             or source_changed
         )
