@@ -14,7 +14,8 @@ Antigravity CLI and Antigravity Desktop store conversations in separate local st
 
 `agy-sync` handles all of these safely:
 
-- **Dry-run by default** — `agy-sync`, `agy-sync plan`, and `agy-sync sync` make **zero filesystem writes** unless `--apply` is explicitly passed.
+- **Interactive Terminal UI (zero dependencies)** — Run `agy-sync` (or `agy-sync tui`) in any TTY or SSH session to browse conversations, inspect subagents and workspace URIs, search/filter, pick target Desktop projects, preview dry-runs, and apply selected sessions with interactive safety toggles.
+- **Dry-run by default** — `agy-sync plan`, `agy-sync sync`, and `agy-sync tui` make **zero filesystem writes** unless you explicitly pass `--apply` or confirm in the Apply modal.
 - **Strictly read-only on source stores** — Every source SQLite database is opened with `file:<path>?mode=ro` and `PRAGMA query_only = ON`. Original conversations are never modified or deleted.
 - **WAL-safe SQLite copying** — Uses `sqlite3.Connection.backup()` into a temporary sibling file, verifies `PRAGMA integrity_check == "ok"`, and atomically swaps via `os.replace()`.
 - **Wire-safe protobuf rewriting** — Recursively parses and re-serializes protobuf messages so variable-length path rewrites (`antigravity-cli/brain/<old>` ↔ `antigravity/brain/<new>`) recompute all enclosing varint length prefixes cleanly.
@@ -59,6 +60,30 @@ agy-sync --help
 ---
 
 ## Quick Start
+
+### Interactive TUI (recommended)
+
+Run `agy-sync` directly in an interactive terminal (or explicitly `agy-sync tui`):
+
+```bash
+agy-sync
+agy-sync tui --direction cli-to-desktop
+```
+
+The TUI opens in read-only browse mode with zero writes until you confirm in the Apply modal (`x` → `y`). It works over SSH on Linux servers as well as macOS and Windows, adapting automatically between side-by-side split pane (`width >= 106`) and compact stacked layout (`80x24`).
+
+| Key | Action |
+| :--- | :--- |
+| `↑` / `↓` or `k` / `j` | Move highlight (`PgUp`/`PgDn`, `g`/`G` to jump) |
+| `Space` / `a` / `c` | Toggle select / select all actionable / clear selection |
+| `1` / `2` / `3` | Switch direction: `Both` / `CLI→Desktop` / `Desktop→CLI` |
+| `f` or `Tab` | Cycle filter: `All` / `Actionable` / `Back-sync` / `Synced` |
+| `/` | Live search by title, UUID, project, or workspace |
+| `p` | Open Desktop Project Picker override |
+| `d` or `Enter` | Dry-Run Preview modal (zero writes) |
+| `x` | Confirm Apply modal (toggles: `l` Live RPC, `w` Allow Live CLI, `F` Force, `b` Backup) |
+| `r` | Refresh stores, daemon status, and sync plan |
+| `?` / `q` | Help overlay / Quit |
 
 ### 1. Inspect your local stores (read-only)
 
@@ -154,6 +179,7 @@ agy-sync plan --cli-dir /path/to/antigravity-cli --app-dir /path/to/antigravity 
 
 | Command | Description | Writes to disk? |
 | :--- | :--- | :--- |
+| `agy-sync tui` | Launch the interactive Terminal UI (also default for bare `agy-sync` in a TTY) | Only when confirmed (`x` → `y`) |
 | `agy-sync status` | Show store paths, daemon status, session counts, and ledger summary | No |
 | `agy-sync projects` | List discovered Desktop projects and workspace paths | No |
 | `agy-sync plan` | Compute and display the sync plan | No |
@@ -161,9 +187,9 @@ agy-sync plan --cli-dir /path/to/antigravity-cli --app-dir /path/to/antigravity 
 
 | Flag | Applies to | Description |
 | :--- | :--- | :--- |
-| `-d, --direction {cli-to-desktop,desktop-to-cli,both}` | `plan`, `sync` | Sync direction (default: `both`) |
+| `-d, --direction {cli-to-desktop,desktop-to-cli,both}` | `tui`, `plan`, `sync` | Sync direction (default: `both`) |
 | `-s, --session <uuid>` | `plan`, `sync` | Filter to specific root conversation UUID(s); repeatable |
-| `-p, --project <id-or-name>` | `plan`, `sync` | Override target Desktop project for `cli-to-desktop` |
+| `-p, --project <id-or-name>` | `tui`, `plan`, `sync` | Override target Desktop project for `cli-to-desktop` |
 | `-n, --dry-run` | `sync` | Plan only with zero writes (default when `--apply` is omitted) |
 | `--apply` | `sync` | Execute the planned writes |
 | `--force` | `plan`, `sync` | Re-sync up-to-date mirrors or overwrite diverged mirrors |
