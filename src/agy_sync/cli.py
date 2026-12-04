@@ -250,6 +250,14 @@ def _serialize_result(result: SyncResult) -> dict[str, Any]:
     }
 
 
+def _format_title(title: str, max_len: int = 80) -> str:
+    """Normalize whitespace and truncate long display titles with an ellipsis."""
+    clean = " ".join(title.split())
+    if len(clean) <= max_len:
+        return clean
+    return f"{clean[: max_len - 3].rstrip()}..."
+
+
 def _print_plan(plan: SyncPlan, *, dry_run: bool) -> None:
     mode_label = "DRY-RUN (read-only, zero writes)" if dry_run else "APPLY"
     print(f"agy-sync [{mode_label}] direction={plan.direction.value}")
@@ -286,7 +294,7 @@ def _print_plan(plan: SyncPlan, *, dry_run: bool) -> None:
             if action.target_project_id
             else ""
         )
-        title_short = action.title.replace("\n", " ")[:60]
+        title_short = _format_title(action.title)
         src_short = action.source_session_id[:8]
         dst_short = action.target_session_id[:8]
         back_sync_str = " [back-sync]" if action.is_back_sync else ""
