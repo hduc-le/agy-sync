@@ -178,3 +178,19 @@ def test_cli_back_sync_json_and_text_output(
     assert sync_data["applied_count"] == 1
     assert sync_data["outcomes"][0]["is_back_sync"] is True
     assert sync_data["outcomes"][0]["target_session_id"] == cid
+
+
+def test_format_title_truncates_with_ellipsis() -> None:
+    from agy_sync.cli import _format_title
+
+    short = "Short title\nwith newline"
+    assert _format_title(short) == "Short title with newline"
+
+    long_title = (
+        "Answer briefly without running any tools: "
+        "(1) Do you have a full context of the project?"
+    )
+    formatted = _format_title(long_title, max_len=60)
+    assert len(formatted) <= 60
+    assert formatted.endswith("...")
+    assert not formatted.endswith(" ...")
