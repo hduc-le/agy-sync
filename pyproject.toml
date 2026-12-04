@@ -1,0 +1,62 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "agy-sync"
+version = "0.1.0"
+description = "Safe, zero-dependency bidirectional conversation sync between Antigravity CLI and Antigravity Desktop."
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "hduc-le" }]
+requires-python = ">=3.10"
+keywords = ["antigravity", "agy", "cli", "desktop", "sync", "conversations", "sqlite", "protobuf"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Utilities",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/hduc-le/agy-sync"
+Repository = "https://github.com/hduc-le/agy-sync"
+Issues = "https://github.com/hduc-le/agy-sync/issues"
+
+[project.scripts]
+agy-sync = "agy_sync.cli:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.8",
+    "pyright>=1.1.380",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/agy_sync"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.pyright]
+pythonVersion = "3.10"
+typeCheckingMode = "standard"
+include = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
