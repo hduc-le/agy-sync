@@ -130,3 +130,51 @@ def test_cli_plan_and_sync_default_dry_run_vs_apply(
     assert apply_data["applied_count"] == 1
     assert snapshot_tree(isolated_paths.cli_dir) == cli_before
     assert isolated_paths.resolved_state_file().is_file()
+
+
+def test_cli_back_sync_json_and_text_output(
+    isolated_paths: StorePaths,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import sqlite3
+
+    from agy_sync.mapper import map_cid
+    from agy_sync.models import Direction
+
+    cid = _seed_one_cli_session(isolated_paths)
+    mirror_cid = map_cid(cid, Direction.CLI_TO_DESKTOP)
+
+    rc = main(["sync", "--apply", "--direction", "cli-to-desktop", *_path_args(isolated_paths)])
+    assert rc == 0
+    capsys.readouterr()
+
+    with sqlite3.connect(str(isolated_paths.app_dir / "conversation_summaries.db")) as conn:
+        conn.execute(
+            "UPDATE conversation_summaries SET step_count = 4, "
+            "last_modified_time = '2026-12-03 18:00:00.000000+00:00' "
+            "WHERE conversation_id = ?",
+            (mirror_cid,),
+        )
+        conn.commit()
+
+    rc = main(["plan", "--direction", "both", "--json", *_path_args(isolated_paths)])
+    assert rc == 0
+    plan_data = json.loads(capsys.readouterr().out)
+    back_actions = [a for a in plan_data["actions"] if a["is_back_sync"]]
+    assert len(back_actions) == 1
+    assert back_actions[0]["kind"] == "update"
+    assert back_actions[0]["target_session_id"] == cid
+
+    rc = main(["plan", "--direction", "both", *_path_args(isolated_paths)])
+    assert rc == 0
+    text_out = capsys.readouterr().out
+    assert "[back-sync]" in text_out
+    assert "back-sync fast-forward" in text_out
+
+    rc = main(["sync", "--apply", "--direction", "both", "--json", *_path_args(isolated_paths)])
+    assert rc == 0
+    sync_data = json.loads(capsys.readouterr().out)
+    assert sync_data["succeeded"] is True
+    assert sync_data["applied_count"] == 1
+    assert sync_data["outcomes"][0]["is_back_sync"] is True
+    assert sync_data["outcomes"][0]["target_session_id"] == cid

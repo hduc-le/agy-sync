@@ -19,9 +19,9 @@ Antigravity CLI and Antigravity Desktop store conversations in separate local st
 - **WAL-safe SQLite copying** — Uses `sqlite3.Connection.backup()` into a temporary sibling file, verifies `PRAGMA integrity_check == "ok"`, and atomically swaps via `os.replace()`.
 - **Wire-safe protobuf rewriting** — Recursively parses and re-serializes protobuf messages so variable-length path rewrites (`antigravity-cli/brain/<old>` ↔ `antigravity/brain/<new>`) recompute all enclosing varint length prefixes cleanly.
 - **Full recursive subagent trees** — Discovers and syncs multi-level subagents (`depth 0 → 1 → 2+`), remapping `parent_conversation_id`, `conversation_parents`, `conversations_fts`, `brain/`, and `annotations/*.pbtxt`.
-- **Two-layer anti-loop idempotency** — Uses deterministic UUID5 mapping (`antigravity-desktop:<cid>` / `antigravity-cli:<cid>`) plus both a persistent ledger (`~/.gemini/agy-sync/state.json`) and stateless reverse-map detection so syncing `CLI → Desktop → CLI` never creates duplicate loops.
+- **Two-layer anti-loop & fast-forward back-sync** — Uses deterministic UUID5 mapping (`antigravity-desktop:<cid>` / `antigravity-cli:<cid>`), a persistent ledger (`~/.gemini/agy-sync/state.json`), and stateless reverse-map detection so syncing `CLI → Desktop → CLI` never creates duplicate loops (`A''`), while safely fast-forwarding edits made on a mirror back to its origin when the origin is untouched.
 - **Daemon safety guardrails** — Detects active Desktop and CLI daemons via `daemon/hub_*.json` and refuses direct SQLite/proto writes while the target daemon is running (supporting `--live-rpc` for Desktop or `--allow-live` for CLI).
-- **Automatic pre-write backups** — Snapshots target `conversation_summaries.db` and summary proto caches under `~/.gemini/agy-sync/backups/<timestamp>/` before applying offline writes.
+- **Automatic pre-write backups** — Snapshots target `conversation_summaries.db`, summary proto caches, and any existing `conversations/<dst_cid>.db` about to be updated under `~/.gemini/agy-sync/backups/<timestamp>/` before applying writes.
 
 ---
 
@@ -101,11 +101,17 @@ agy-sync sync --direction desktop-to-cli --apply
 
 *(If a CLI daemon is running and you explicitly want to proceed, pass `--allow-live`.)*
 
-### 5. Bidirectional sync
+### 5. Bidirectional sync & CLI ↔ Desktop ping-pong
 
 ```bash
 agy-sync sync --direction both --apply
 ```
+
+You can continue the **same conversation** back and forth across CLI and Desktop:
+1. Start in CLI (`A`), sync to Desktop (`A'`).
+2. Continue chatting in Desktop (`A'`), then run `agy-sync sync --direction both --apply` — `agy-sync` fast-forwards `A' → A` in place (`[back-sync]`) without creating a third copy.
+3. Continue chatting in CLI (`A`), then run `agy-sync sync --direction both --apply` — `agy-sync` fast-forwards `A → A'` in place.
+4. If both sides were edited independently (or `state.json` has no watermark proving the origin is untouched), `agy-sync` reports `CONFLICT` and refuses to overwrite unless `--force` is explicitly passed.
 
 ---
 
@@ -172,8 +178,8 @@ agy-sync plan --cli-dir /path/to/antigravity-cli --app-dir /path/to/antigravity 
 ## Data Safety, Backups & Recovery
 
 - **Ledger location:** `~/.gemini/agy-sync/state.json` (tracks synced root/subagent pairs and timestamps for idempotency and conflict detection).
-- **Pre-write backups:** Before offline writes, `agy-sync` snapshots the target store's `conversation_summaries.db` and `agyhub_summaries_proto.pb` / `jetbox_summaries_proto.pb` into `~/.gemini/agy-sync/backups/<YYYYMMDD_HHMMSS>/`.
-- **Restoring from backup:** Quit the target Antigravity app, copy the backed-up `conversation_summaries.db` and `*.pb` back into `~/.gemini/antigravity/` (or `~/.gemini/antigravity-cli/`), and remove any newly created mapped `<uuid>.db` files if desired.
+- **Pre-write backups:** Before writes, `agy-sync` snapshots the target store's `conversation_summaries.db`, `agyhub_summaries_proto.pb` / `jetbox_summaries_proto.pb`, and any existing `conversations/<dst_cid>.db` being updated into `~/.gemini/agy-sync/backups/<YYYYMMDD_HHMMSS>/<store>/`.
+- **Restoring from backup:** Quit the target Antigravity app, copy the backed-up `conversation_summaries.db`, `*.pb`, and any `conversations/<cid>.db` back into `~/.gemini/antigravity/` (or `~/.gemini/antigravity-cli/`).
 - **Technical specification:** See [docs/DESIGN.md](docs/DESIGN.md) for the complete storage schema, protobuf wire layout, UUID mapping rules, and daemon safety design.
 
 ---

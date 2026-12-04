@@ -10,7 +10,7 @@ Bidirectional, non-destructive conversation synchronization tool between **Antig
    - SQLite databases are copied via `sqlite3.Connection.backup()` (WAL-safe), never `shutil.copy2()`.
    - Protobuf blobs are rewritten using a wire-format-aware length-prefixed rewriter, never naive `bytes.replace()` on variable-length strings.
    - Active Desktop or CLI daemons are detected before writing; direct SQLite/proto writes against a live target daemon are blocked unless routed through safe live RPCs.
-4. **Anti-loop idempotency**: Syncing `A -> B` and then `B -> A` never creates duplicate ping-pong copies. Re-syncing when the origin has newer steps updates the existing mirror in place.
+4. **Anti-loop idempotency & fast-forward back-sync**: Syncing `A -> A'` and continuing on `A'` never creates duplicate ping-pong UUID loops (`A''`). Instead, `agy-sync` supports symmetric fast-forward back-sync (`A' -> A`) whenever the mirror changed and the ledger proves the origin is untouched, while flagging `CONFLICT` on divergence or missing watermarks.
 5. **Strict `--dry-run` mode**: Performs complete discovery, project matching, tree resolution, anti-loop classification, and diff reporting with zero filesystem writes.
 6. **Zero runtime third-party dependencies**: Pure Python 3.10+ standard library (`sqlite3`, `uuid`, `json`, `urllib`, `argparse`, `dataclasses`, `pathlib`, `tempfile`).
 
@@ -429,25 +429,30 @@ The ledger is written atomically (`state.json.tmp.<pid>` -> `os.replace()`) ONLY
 Even if `state.json` is deleted or a session was previously migrated by `agy-session-migrator`, before planning `src_store -> dst_store`:
 1. Enumerate all native conversation IDs `dst_cids` in `dst_store`.
 2. Compute the reverse-lookup set: `mirrors_from_dst = {map_cid(x, reverse(direction)): x for x in dst_cids}`.
-3. If a candidate `src_cid` is in `mirrors_from_dst`, it is definitively a mirror of `origin_cid = mirrors_from_dst[src_cid]` in `dst_store`. It is classified as `MIRROR_SKIP` and NEVER re-mapped into a third UUID.
+3. If a candidate `src_cid` is in `mirrors_from_dst`, it is definitively a mirror of `origin_cid = mirrors_from_dst[src_cid]` in `dst_store`. Its target UUID is always `origin_cid` (never `map_cid(src_cid, direction)` / `A''`). Because no ledger watermark exists to prove `origin_cid` is unmodified, if the mirror has newer steps/descendants it is classified as `CONFLICT` (overridable only with `--force`); if unchanged it is `UP_TO_DATE`.
 
-### 5.3 Session Classification & Idempotent Re-Sync Rules
+### 5.3 Session Classification, Fast-Forward Back-Sync & Idempotent Re-Sync Rules
 
-For each candidate root session `S` in `src_store` (syncing `src -> dst` with `dst_cid = map_cid(S.cid, direction)`):
+Unified tree ID resolution (`resolve_tree_id_map`) maps every node in a candidate root tree before classification:
+- Known mirrors (via `ledger.get_by_mirror` or `reverse_mirrors`) map back to their exact target-store UUID (`origin_cid`).
+- Known origins (via `ledger.get_by_origin`) map to their recorded `mirror_cid`.
+- Brand-new nodes (including newly spawned subagents on a mirror side) map deterministically via `map_cid(cid, direction)` and are recorded in the ledger so future syncs in the opposite direction map them back cleanly without duplicating.
+
+For each candidate root session `S` in `src_store` (syncing `src -> dst`):
 
 | Classification | Condition | Action |
 | :--- | :--- | :--- |
-| `MIRROR_SKIP` | `S.cid` is a known mirror from `dst_store` (via ledger or stateless reverse-map) | Skip (anti-loop). If `S` has more steps than its recorded `mirror_step_count`, emit a divergence warning. |
-| `NEW` | `dst_cid` does not exist in `dst_store` | Sync full tree (`S` + all recursive descendants) |
-| `UPDATE` | `dst_cid` exists in `dst_store`, `dst` has NOT independently diverged since last sync, and (`S.step_count > dst.step_count` or `S.last_modified_time > dst.last_modified_time` or any descendant is newer/added) | Re-sync updated nodes in tree (idempotent overwrite of `dst_cid`) |
-| `UP_TO_DATE` | `dst_cid` exists and source has no newer steps or timestamps (and `--force` not set) | Skip cleanly |
-| `DIVERGED` | Ledger shows `dst_cid` was modified in `dst_store` (`dst.step_count > ledger.mirror_step_count` or `dst.last_modified_time > ledger.mirror_last_modified_time`) AND `S` also changed in `src_store` | Skip by default with warning; overwrite only with `--force` |
+| `CREATE` | Target UUID does not exist in `dst_store` (new session or back-sync restore of deleted origin) | Sync full tree (`S` + all recursive descendants) |
+| `UPDATE` (forward) | `S` is an origin, `dst_cid` exists, `dst` has NOT diverged since ledger watermark, and `S` (or any descendant) is newer/added | Re-sync updated tree into `dst_cid` in place |
+| `UPDATE` (back-sync, `is_back_sync=True`) | `S` is a known mirror of `origin_cid` with a ledger record proving `origin_cid` (and its synced descendants) are untouched, and `S` (or any descendant) has newer steps/mtime or a new subagent | Fast-forward back-sync `S -> origin_cid` in place; preserve Desktop `project_id`/`folder_uri` unless `--project` is passed; update the existing ledger record watermarks in place |
+| `UP_TO_DATE` | Target exists and source/mirror has no newer steps, timestamps, or descendants (and `--force` not set) | Skip cleanly (never creates `A''`) |
+| `CONFLICT` | Both origin and mirror modified since last sync, OR stateless back-sync where mirror changed but no ledger watermark exists to prove origin is untouched | Skip by default with warning; overwrite only with `--force` |
 
 When `--direction both` is invoked:
 1. Run discovery on both stores once.
-2. Plan `cli -> desktop` (skipping any CLI sessions that are mirrors of Desktop sessions).
-3. Plan `desktop -> cli` (skipping any Desktop sessions that are mirrors of CLI sessions, including mirrors planned in step 2).
-4. Execute both plans in a deterministic order.
+2. Plan `cli -> desktop` (including any `CLI mirror -> Desktop origin` back-syncs). Record all target Desktop UUIDs planned for write (`planned_desktop_cids`) or reported as conflicted (`conflicted_desktop_cids`).
+3. Plan `desktop -> cli`, immediately skipping any Desktop root already in `planned_desktop_cids` or `conflicted_desktop_cids` so both directions never collide on the same pair in one run.
+4. Execute planned actions in deterministic order, updating existing ledger records in place for mirror nodes so unlimited `CLI <-> Desktop` ping-pong works seamlessly.
 
 ---
 
@@ -552,7 +557,7 @@ If an error occurs at any point, remove `tmp_db_path` in `except` so no partial 
 
 ### 8.2 Pre-Write Backups
 
-Before mutating target index files (`conversation_summaries.db` and `agyhub_summaries_proto.pb` / `jetbox_summaries_proto.pb`), snapshot them into `~/.gemini/agy-sync/backups/<YYYYMMDD_HHMMSS>/` using `sqlite3.Connection.backup()` for the SQLite DB and `shutil.copy2()` for the proto cache. Keep the backup directory configurable (`--no-backup` to opt out).
+Before mutating target index files (`conversation_summaries.db` and `agyhub_summaries_proto.pb` / `jetbox_summaries_proto.pb`), snapshot them into `~/.gemini/agy-sync/backups/<YYYYMMDD_HHMMSS>/<target_store>/` using `sqlite3.Connection.backup()` for the SQLite DB and `shutil.copy2()` for the proto cache. In addition, whenever an `UPDATE` action (forward or back-sync) is about to replace an existing `conversations/<dst_cid>.db`, snapshot that existing `.db` via `sqlite3.Connection.backup()` into `~/.gemini/agy-sync/backups/<YYYYMMDD_HHMMSS>/<target_store>/conversations/<dst_cid>.db` before atomic replacement. Keep backups opt-out via `--no-backup`.
 
 ### 8.3 Daemon & Live-Hub Safety Policy
 

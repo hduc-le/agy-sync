@@ -328,6 +328,7 @@ def _inspect_conv_db_fallback(
         last_user_input_time=mtime_iso,
         status="CASCADE_RUN_STATUS_IDLE",
         nesting_depth=1 if parent_id else 0,
+        extra={"from_db_fallback": True},
     )
     return summary, parent_id
 

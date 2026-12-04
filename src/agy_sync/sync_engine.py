@@ -30,6 +30,7 @@ from agy_sync.mapper import (
     build_tree_replacements,
     classify_tree,
     map_cid,
+    resolve_tree_id_map,
 )
 from agy_sync.models import (
     ActionKind,
@@ -113,6 +114,54 @@ CREATE VIRTUAL TABLE IF NOT EXISTS conversations_fts USING fts5(
 """
 
 
+def _resolve_target_project(
+    *,
+    single_dir: Direction,
+    root: SessionSummary,
+    target_cid: str,
+    is_back_sync: bool,
+    dst_sessions: Mapping[str, SessionSummary],
+    projects: list[ProjectInfo],
+    project_override: str | None,
+) -> tuple[str, str, str, bool]:
+    """Resolve (project_id, project_name, folder_uri, emit_outside_warning)."""
+    if single_dir is not Direction.CLI_TO_DESKTOP:
+        return "default-cli-project", "CLI Project", "", False
+
+    if project_override is not None:
+        pid, pname, uri = resolve_desktop_project(
+            root.workspace_uris,
+            projects,
+            override=project_override,
+        )
+        return pid, pname, uri, pid == "outside-of-project"
+
+    if is_back_sync:
+        existing_origin = dst_sessions.get(target_cid)
+        if (
+            existing_origin is not None
+            and existing_origin.project_id
+            and existing_origin.project_id != "default-cli-project"
+        ):
+            matched = next(
+                (p for p in projects if p.project_id == existing_origin.project_id),
+                None,
+            )
+            if matched is not None:
+                return matched.project_id, matched.name, matched.folder_uri, False
+            fallback_uri = (
+                existing_origin.workspace_uris[0] if existing_origin.workspace_uris else ""
+            )
+            return existing_origin.project_id, existing_origin.project_id, fallback_uri, False
+
+    pid, pname, uri = resolve_desktop_project(
+        root.workspace_uris,
+        projects,
+        override=None,
+    )
+    return pid, pname, uri, pid == "outside-of-project"
+
+
 def _plan_single_direction(
     *,
     single_dir: Direction,
@@ -121,10 +170,12 @@ def _plan_single_direction(
     projects: list[ProjectInfo],
     ledger: SyncLedger,
     extra_dst_cids: set[str],
+    handled_src_cids: set[str],
+    conflicted_src_cids: set[str],
     session_ids: set[str] | None,
     project_override: str | None,
     force: bool,
-) -> tuple[list[SyncAction], set[str]]:
+) -> tuple[list[SyncAction], set[str], set[str]]:
     src_store = single_dir.source_store
     dst_store = single_dir.target_store
 
@@ -134,42 +185,58 @@ def _plan_single_direction(
     trees = build_session_trees(src_discovery)
     actions: list[SyncAction] = []
     planned_target_cids: set[str] = set()
+    conflicted_target_cids: set[str] = set()
 
     for tree in trees:
         root = tree.root
         if session_ids is not None and root.session_id not in session_ids:
             continue
 
-        kind, reason, warnings = classify_tree(
+        id_map, is_back_sync = resolve_tree_id_map(
             tree,
             single_dir,
-            dst_sessions=dst_discovery.sessions,
             reverse_mirrors=reverse_mirrors,
             ledger=ledger,
-            force=force,
         )
-
-        id_map = {s.session_id: map_cid(s.session_id, single_dir) for s in tree.all_sessions()}
         target_cid = id_map[root.session_id]
 
-        if single_dir is Direction.CLI_TO_DESKTOP:
-            target_project_id, target_project_name, target_folder_uri = resolve_desktop_project(
-                root.workspace_uris,
-                projects,
-                override=project_override,
-            )
-            if target_project_id == "outside-of-project" and kind in (
-                ActionKind.CREATE,
-                ActionKind.UPDATE,
-            ):
-                warnings = (*warnings, "no matching Desktop project; assigning outside-of-project")
+        if root.session_id in handled_src_cids:
+            kind = ActionKind.SKIP
+            reason = f"already planned in {single_dir.reversed.value} in this run"
+            warnings: tuple[str, ...] = ()
+        elif root.session_id in conflicted_src_cids:
+            kind = ActionKind.SKIP
+            reason = f"conflict already reported in {single_dir.reversed.value} for this pair"
+            warnings = ()
         else:
-            target_project_id = "default-cli-project"
-            target_project_name = "CLI Project"
-            target_folder_uri = ""
+            kind, reason, warnings = classify_tree(
+                tree,
+                single_dir,
+                dst_sessions=dst_discovery.sessions,
+                reverse_mirrors=reverse_mirrors,
+                ledger=ledger,
+                id_map=id_map,
+                force=force,
+            )
+
+        target_project_id, target_project_name, target_folder_uri, warn_outside = (
+            _resolve_target_project(
+                single_dir=single_dir,
+                root=root,
+                target_cid=target_cid,
+                is_back_sync=is_back_sync,
+                dst_sessions=dst_discovery.sessions,
+                projects=projects,
+                project_override=project_override,
+            )
+        )
+        if warn_outside and kind in (ActionKind.CREATE, ActionKind.UPDATE):
+            warnings = (*warnings, "no matching Desktop project; assigning outside-of-project")
 
         if kind in (ActionKind.CREATE, ActionKind.UPDATE):
             planned_target_cids.update(id_map.values())
+        elif kind is ActionKind.CONFLICT:
+            conflicted_target_cids.update(id_map.values())
 
         actions.append(
             SyncAction(
@@ -187,6 +254,7 @@ def _plan_single_direction(
                 target_project_name=target_project_name,
                 target_folder_uri=target_folder_uri,
                 warnings=warnings,
+                is_back_sync=is_back_sync,
             )
         )
 
@@ -220,7 +288,7 @@ def _plan_single_direction(
             )
         )
 
-    return actions, planned_target_cids
+    return actions, planned_target_cids, conflicted_target_cids
 
 
 def build_sync_plan(
@@ -242,50 +310,58 @@ def build_sync_plan(
     warnings: list[str] = []
 
     if direction is Direction.CLI_TO_DESKTOP:
-        dir_actions, _ = _plan_single_direction(
+        dir_actions, _, _ = _plan_single_direction(
             single_dir=Direction.CLI_TO_DESKTOP,
             src_discovery=cli_discovery,
             dst_discovery=desktop_discovery,
             projects=projects,
             ledger=ledger,
             extra_dst_cids=set(),
+            handled_src_cids=set(),
+            conflicted_src_cids=set(),
             session_ids=session_ids,
             project_override=project_override,
             force=force,
         )
         actions.extend(dir_actions)
     elif direction is Direction.DESKTOP_TO_CLI:
-        dir_actions, _ = _plan_single_direction(
+        dir_actions, _, _ = _plan_single_direction(
             single_dir=Direction.DESKTOP_TO_CLI,
             src_discovery=desktop_discovery,
             dst_discovery=cli_discovery,
             projects=projects,
             ledger=ledger,
             extra_dst_cids=set(),
+            handled_src_cids=set(),
+            conflicted_src_cids=set(),
             session_ids=session_ids,
             project_override=None,
             force=force,
         )
         actions.extend(dir_actions)
     else:
-        c2d_actions, planned_desktop_cids = _plan_single_direction(
+        c2d_actions, planned_desktop_cids, conflicted_desktop_cids = _plan_single_direction(
             single_dir=Direction.CLI_TO_DESKTOP,
             src_discovery=cli_discovery,
             dst_discovery=desktop_discovery,
             projects=projects,
             ledger=ledger,
             extra_dst_cids=set(),
+            handled_src_cids=set(),
+            conflicted_src_cids=set(),
             session_ids=session_ids,
             project_override=project_override,
             force=force,
         )
-        d2c_actions, _ = _plan_single_direction(
+        d2c_actions, _, _ = _plan_single_direction(
             single_dir=Direction.DESKTOP_TO_CLI,
             src_discovery=desktop_discovery,
             dst_discovery=cli_discovery,
             projects=projects,
             ledger=ledger,
             extra_dst_cids=planned_desktop_cids,
+            handled_src_cids=planned_desktop_cids,
+            conflicted_src_cids=conflicted_desktop_cids,
             session_ids=session_ids,
             project_override=None,
             force=force,
@@ -910,6 +986,16 @@ def execute_sync_plan(
                 src_db = session.db_path or (src_dir / "conversations" / f"{src_cid}.db")
                 dst_db = dst_dir / "conversations" / f"{dst_cid}.db"
 
+                if backup and action.kind is ActionKind.UPDATE and dst_db.is_file():
+                    backup_conv_db = (
+                        backup_root
+                        / stamp
+                        / target_store.value
+                        / "conversations"
+                        / f"{dst_cid}.db"
+                    )
+                    backup_database(dst_db, backup_conv_db)
+
                 ensure_title = (
                     action.title
                     if is_root and action.direction is Direction.CLI_TO_DESKTOP and action.title
@@ -973,13 +1059,45 @@ def execute_sync_plan(
                 )
 
             for session in action.source_tree.all_sessions():
-                ledger.record_sync(
-                    origin=session,
-                    mirror_store=target_store,
-                    mirror_cid=action.id_map[session.session_id],
-                    tree_root_origin_cid=action.source_tree.root.session_id,
-                    target_project_id=action.target_project_id,
+                src_cid = session.session_id
+                dst_cid = action.id_map[src_cid]
+                dst_db = dst_dir / "conversations" / f"{dst_cid}.db"
+                dst_mtime_ns = (
+                    dst_db.stat().st_mtime_ns if dst_db.is_file() else session.db_mtime_ns
                 )
+
+                existing_as_mirror = ledger.get_by_mirror(action.source_store, src_cid)
+                is_node_reverse_mapped = (
+                    dst_cid != map_cid(src_cid, action.direction)
+                    and map_cid(dst_cid, action.direction.reversed) == src_cid
+                )
+                if (
+                    existing_as_mirror is not None
+                    and existing_as_mirror.origin_store == target_store.value
+                    and existing_as_mirror.origin_cid == dst_cid
+                ) or is_node_reverse_mapped:
+                    root_origin_cid = (
+                        action.target_session_id
+                        if action.is_back_sync
+                        else action.source_tree.root.session_id
+                    )
+                    ledger.record_back_sync(
+                        mirror=session,
+                        origin_store=target_store,
+                        origin_cid=dst_cid,
+                        origin_mtime_ns=dst_mtime_ns,
+                        tree_root_origin_cid=root_origin_cid,
+                        target_project_id=action.target_project_id,
+                    )
+                else:
+                    ledger.record_sync(
+                        origin=session,
+                        mirror_store=target_store,
+                        mirror_cid=dst_cid,
+                        tree_root_origin_cid=action.source_tree.root.session_id,
+                        target_project_id=action.target_project_id,
+                        mirror_mtime_ns=dst_mtime_ns,
+                    )
             ledger_dirty = True
 
             outcomes.append(
