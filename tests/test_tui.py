@@ -1020,3 +1020,54 @@ def test_cli_tui_non_tty_bare_help_and_tty_auto_launch(
     assert len(launched) == 1
     assert launched[0][1] is Direction.BIDIRECTIONAL
     assert launched[0][2] is None
+
+
+def test_tui_apply_renders_live_progress_bar_frames(isolated_paths: StorePaths) -> None:
+    paths = isolated_paths
+    cli_1 = "b1000000-0000-4000-8000-000000000001"
+    cli_2 = "b1000000-0000-4000-8000-000000000002"
+    _seed_session(paths, store=StoreKind.CLI, cid=cli_1, title="First Sync Session", step_count=4)
+    _seed_session(paths, store=StoreKind.CLI, cid=cli_2, title="Second Sync Session", step_count=6)
+
+    state = load_tui_state(paths, direction=Direction.CLI_TO_DESKTOP)
+    assert len(state.plan.actions) == 2
+    state.selected_keys.add((Direction.CLI_TO_DESKTOP.value, cli_1))
+    state.selected_keys.add((Direction.CLI_TO_DESKTOP.value, cli_2))
+
+    # Open Confirm Apply modal and confirm with 'y'
+    assert handle_key(state, "x") is None
+    assert state.mode is TuiMode.CONFIRM_APPLY
+    cmd = handle_key(state, "y")
+    assert cmd == "execute_apply"
+
+    captured_pcts: list[int] = []
+    captured_frames: list[str] = []
+
+    def _capture_render(st: TuiState) -> None:
+        assert st.mode is TuiMode.APPLYING
+        assert st.apply_progress is not None
+        # Stray keypresses during APPLYING are safely ignored
+        assert handle_key(st, "q") is None
+        assert st.mode is TuiMode.APPLYING
+        captured_pcts.append(st.apply_progress.percent)
+        frame = render_screen(st, 90, 26, color=False)
+        captured_frames.append(frame)
+        lines = frame.split("\n")
+        assert len(lines) == 26
+        assert all(visible_width(line) == 90 for line in lines)
+
+    keep = perform_tui_command(state, "execute_apply", on_render=_capture_render)
+    assert keep is True
+    assert state.mode is TuiMode.RESULT_SUMMARY
+    assert state.apply_progress is None
+    assert state.last_result is not None
+    assert state.last_result.succeeded is True
+    assert state.last_result.applied_count == 2
+
+    # Progress emitted multiple live updates monotonically reaching 100%
+    assert len(captured_pcts) >= 5
+    assert captured_pcts[0] == 0
+    assert captured_pcts[-1] == 100
+    assert captured_pcts == sorted(captured_pcts)
+    assert any("Applying Sync" in f and "█" in f for f in captured_frames)
+    assert any("100%" in f for f in captured_frames)

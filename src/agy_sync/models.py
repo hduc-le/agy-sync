@@ -277,6 +277,32 @@ class SyncPlan:
 
 
 @dataclass(frozen=True)
+class SyncProgress:
+    """Real-time progress snapshot emitted while execute_sync_plan runs."""
+
+    completed_actions: int
+    total_actions: int
+    completed_nodes: int
+    total_nodes: int
+    current_action: SyncAction | None = None
+    stage: str = ""
+    bytes_written: int = 0
+    succeeded_count: int = 0
+    failed_count: int = 0
+    recent_items: tuple[tuple[bool, str], ...] = ()
+
+    @property
+    def percent(self) -> int:
+        if self.total_nodes > 0:
+            ratio = self.completed_nodes / self.total_nodes
+        elif self.total_actions > 0:
+            ratio = self.completed_actions / self.total_actions
+        else:
+            return 100
+        return max(0, min(100, int(round(ratio * 100))))
+
+
+@dataclass(frozen=True)
 class ActionOutcome:
     """Execution outcome for a single planned sync action."""
 

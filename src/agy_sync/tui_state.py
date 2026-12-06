@@ -16,6 +16,7 @@ from agy_sync.models import (
     StorePaths,
     SyncAction,
     SyncPlan,
+    SyncProgress,
     SyncResult,
 )
 
@@ -196,6 +197,7 @@ class TuiMode(str, Enum):
     SEARCH = "search"
     PROJECT_PICKER = "project_picker"
     CONFIRM_APPLY = "confirm_apply"
+    APPLYING = "applying"
     DRY_RUN_PREVIEW = "dry_run_preview"
     RESULT_SUMMARY = "result_summary"
     HELP = "help"
@@ -359,6 +361,8 @@ class TuiState:
     modal_scroll: int = 0
     status_banner: str = ""
     last_result: SyncResult | None = None
+    apply_progress: SyncProgress | None = None
+    progress_tick: int = 0
     list_viewport_height: int = 12
 
     def __post_init__(self) -> None:
@@ -522,6 +526,8 @@ def handle_key(state: TuiState, key: str) -> str | None:
         return _handle_dry_run_preview(state, k)
     if state.mode is TuiMode.CONFIRM_APPLY:
         return _handle_confirm_apply(state, k)
+    if state.mode is TuiMode.APPLYING:
+        return None
     if state.mode is TuiMode.RESULT_SUMMARY:
         return _handle_result_summary(state, k)
     if state.mode is TuiMode.HELP:

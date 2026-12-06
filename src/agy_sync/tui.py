@@ -7,11 +7,20 @@ import shutil
 import signal
 import sys
 import time
+from collections.abc import Callable
 from contextlib import suppress
 from typing import Any
 
 from agy_sync.discovery import discover_projects
-from agy_sync.models import ActionKind, Direction, StoreKind, StorePaths, SyncAction, SyncPlan
+from agy_sync.models import (
+    ActionKind,
+    Direction,
+    StoreKind,
+    StorePaths,
+    SyncAction,
+    SyncPlan,
+    SyncProgress,
+)
 from agy_sync.sync_engine import build_sync_plan, execute_sync_plan
 from agy_sync.tui_render import render_screen
 from agy_sync.tui_state import (
@@ -184,7 +193,12 @@ def build_execution_plan(state: TuiState, *, force: bool = False) -> SyncPlan:
     )
 
 
-def perform_tui_command(state: TuiState, command: str) -> bool:
+def perform_tui_command(
+    state: TuiState,
+    command: str,
+    *,
+    on_render: Callable[[TuiState], None] | None = None,
+) -> bool:
     """Execute a high-level command emitted by handle_key(). Returns False to quit."""
     if command == "quit":
         return False
@@ -225,18 +239,55 @@ def perform_tui_command(state: TuiState, command: str) -> bool:
 
     if command == "execute_apply":
         try:
+            targets = state.effective_writable_actions()
+            total_nodes = sum(len(a.source_tree.all_sessions()) for a in targets)
+            state.mode = TuiMode.APPLYING
+            state.progress_tick = 0
+            state.apply_progress = SyncProgress(
+                completed_actions=0,
+                total_actions=len(targets),
+                completed_nodes=0,
+                total_nodes=total_nodes,
+                current_action=targets[0] if targets else None,
+                stage="Planning selected sessions...",
+            )
+            if on_render is not None:
+                on_render(state)
+
             exec_plan = build_execution_plan(state, force=state.opt_force)
+
+            def _on_progress(prog: SyncProgress) -> None:
+                state.apply_progress = prog
+                state.progress_tick += 1
+                if on_render is not None:
+                    on_render(state)
+
             result = execute_sync_plan(
                 exec_plan,
                 dry_run=False,
                 live_rpc=state.opt_live_rpc,
                 allow_live=state.opt_allow_live,
                 backup=state.opt_backup,
+                on_progress=_on_progress,
             )
             state.last_result = result
-            state.mode = TuiMode.RESULT_SUMMARY
-            state.modal_scroll = 0
             if result.succeeded and result.applied_count > 0:
+                if state.apply_progress is not None:
+                    state.apply_progress = SyncProgress(
+                        completed_actions=state.apply_progress.total_actions,
+                        total_actions=state.apply_progress.total_actions,
+                        completed_nodes=state.apply_progress.total_nodes,
+                        total_nodes=state.apply_progress.total_nodes,
+                        current_action=None,
+                        stage="Refreshing plan...",
+                        bytes_written=state.apply_progress.bytes_written,
+                        succeeded_count=state.apply_progress.succeeded_count,
+                        failed_count=state.apply_progress.failed_count,
+                        recent_items=state.apply_progress.recent_items,
+                    )
+                    state.progress_tick += 1
+                    if on_render is not None:
+                        on_render(state)
                 state.selected_keys.clear()
                 refreshed = build_sync_plan(
                     state.paths,
@@ -244,7 +295,11 @@ def perform_tui_command(state: TuiState, command: str) -> bool:
                     project_override=state.project_override,
                 )
                 state.apply_new_plan(refreshed)
+            state.apply_progress = None
+            state.mode = TuiMode.RESULT_SUMMARY
+            state.modal_scroll = 0
         except Exception as exc:
+            state.apply_progress = None
             state.status_banner = f"Apply error: {exc}"
             state.mode = TuiMode.BROWSE
         return True
@@ -467,7 +522,12 @@ def _run_loop_posix(state: TuiState) -> int:
 
             cmd = handle_key(state, key)
             if cmd is not None:
-                keep_running = perform_tui_command(state, cmd)
+
+                def _render_live(st: TuiState) -> None:
+                    cur = _get_terminal_size()
+                    _write_frame(render_screen(st, cur[0], cur[1]), clear=False)
+
+                keep_running = perform_tui_command(state, cmd, on_render=_render_live)
                 if not keep_running:
                     break
             needs_redraw = True
@@ -514,7 +574,12 @@ def _run_loop_windows(state: TuiState) -> int:
 
             cmd = handle_key(state, key)
             if cmd is not None:
-                keep_running = perform_tui_command(state, cmd)
+
+                def _render_live(st: TuiState) -> None:
+                    cur = _get_terminal_size()
+                    _write_frame(render_screen(st, cur[0], cur[1]), clear=False)
+
+                keep_running = perform_tui_command(state, cmd, on_render=_render_live)
                 if not keep_running:
                     break
             needs_redraw = True
