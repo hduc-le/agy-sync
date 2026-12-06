@@ -2,6 +2,12 @@
 
 All notable changes to `agy-sync` are documented in this file.
 
+## [0.3.1] - 2026-12-06
+
+### Added
+- Live `Applying Sync` progress bar modal (`TuiMode.APPLYING`) in the TUI after confirming apply, showing a spinner, percentage bar, session/node/bytes/OK/fail counters, current session & active stage, and scrolling completion log.
+- Optional `on_progress` callback (`SyncProgress`) in `execute_sync_plan()` reporting node-level progress across root sessions and subagents.
+
 ## [0.3.0] - 2026-12-04
 
 ### Added
