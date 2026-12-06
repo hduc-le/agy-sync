@@ -28,6 +28,7 @@ from agy_sync.tui_state import (
 
 _ANSI_TOKEN_RE = re.compile(r"(\x1b\[[0-9;?]*[ -/]*[@-~])")
 _RESET = "\033[0m"
+_SPINNER_FRAMES = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
 
 
 class _Style:
@@ -701,6 +702,8 @@ def _render_footer(state: TuiState, width: int, s: _Style) -> str:
             ("y", "Confirm"),
             ("Esc", "Cancel"),
         ]
+    elif state.mode is TuiMode.APPLYING:
+        items = [("Syncing", "Please wait — writing safely via WAL-safe backup")]
     elif state.mode is TuiMode.RESULT_SUMMARY:
         items = [("↑↓/jk", "Scroll"), ("Enter/Esc", "Return & Refresh")]
     elif state.mode is TuiMode.HELP:
@@ -1142,6 +1145,96 @@ def _render_result_summary_modal(state: TuiState, width: int, height: int, s: _S
     return lines
 
 
+def _render_applying_modal(state: TuiState, width: int, height: int, s: _Style) -> list[str]:
+    modal_w = max(46, min(width - 4, 80))
+    inner_w = modal_w - 2
+    max_modal_h = max(9, height - 4)
+
+    prog = state.apply_progress
+    spinner = _SPINNER_FRAMES[state.progress_tick % len(_SPINNER_FRAMES)]
+
+    if prog is None:
+        pct = 0
+        done_a, total_a = 0, 0
+        done_n, total_n = 0, 0
+        written = 0
+        ok_cnt, fail_cnt = 0, 0
+        stage = "Preparing sync..."
+        current = None
+        recent: tuple[tuple[bool, str], ...] = ()
+    else:
+        pct = prog.percent
+        done_a, total_a = prog.completed_actions, prog.total_actions
+        done_n, total_n = prog.completed_nodes, prog.total_nodes
+        written = prog.bytes_written
+        ok_cnt, fail_cnt = prog.succeeded_count, prog.failed_count
+        stage = prog.stage or "Syncing..."
+        current = prog.current_action
+        recent = prog.recent_items
+
+    bar_w = max(12, inner_w - 14)
+    filled = int(round(bar_w * pct / 100))
+    filled = max(0, min(bar_w, filled))
+    empty = bar_w - filled
+    bar_str = f"{s.bold_green('█' * filled)}{s.dim('░' * empty)}"
+    pct_str = s.bold_cyan(f"{pct:3d}%")
+
+    stats_parts = [
+        f"Sessions {s.bold(f'{done_a}/{total_a}')}",
+        f"Nodes {s.bold(f'{done_n}/{total_n}')}",
+        f"Written {s.bold(_format_bytes(written))}",
+        f"OK {s.bold_green(str(ok_cnt))}",
+    ]
+    if fail_cnt > 0:
+        stats_parts.append(f"Fail {s.bold_red(str(fail_cnt))}")
+
+    header_lines: list[str] = [
+        f" {s.bold_cyan(spinner)} [{bar_str}] {pct_str}",
+        f" {' · '.join(stats_parts)}",
+        "",
+    ]
+
+    if current is not None:
+        arrow = "CLI→Desk" if current.direction is Direction.CLI_TO_DESKTOP else "Desk→CLI"
+        title_clean = sanitize_single_line(current.title or "(untitled)")
+        cur_budget = max(12, inner_w - 22)
+        header_lines.append(
+            f" {s.dim('Current:')} {s.cyan(arrow)} {s.bold(current.source_session_id[:8])} "
+            f"{truncate_display(title_clean, cur_budget)}"
+        )
+    else:
+        header_lines.append(f" {s.dim('Current:')} {s.dim('Finalizing...')}")
+
+    stage_budget = max(12, inner_w - 10)
+    stage_text = truncate_display(sanitize_single_line(stage), stage_budget)
+    header_lines.append(f" {s.dim('Stage:  ')} {stage_text}")
+
+    footer_lines = [
+        f" {s.dim('Applying safely via WAL-safe sqlite3.backup() — please wait...')}",
+    ]
+
+    avail_recent = max(0, max_modal_h - 2 - len(header_lines) - len(footer_lines) - 1)
+    recent_lines: list[str] = []
+    if avail_recent > 0 and recent:
+        recent_lines.append("")
+        shown = recent[-avail_recent:]
+        item_budget = max(12, inner_w - 5)
+        for ok, label in shown:
+            mark = s.bold_green("✓") if ok else s.bold_red("✗")
+            clean_lbl = truncate_display(sanitize_single_line(label), item_budget)
+            recent_lines.append(f" {mark} {clean_lbl}")
+
+    lines: list[str] = [_box_top("Applying Sync", modal_w, s, accent=True)]
+    for row in header_lines:
+        lines.append(_box_row(row, modal_w, s, accent=True))
+    for row in recent_lines:
+        lines.append(_box_row(row, modal_w, s, accent=True))
+    for row in footer_lines:
+        lines.append(_box_row(row, modal_w, s, accent=True))
+    lines.append(_box_bottom(modal_w, s, accent=True, right_hint=f"{pct}%"))
+    return lines
+
+
 def _render_help_modal(state: TuiState, width: int, height: int, s: _Style) -> list[str]:
     modal_w = max(44, min(width - 4, 72))
     max_modal_h = max(10, height - 4)
@@ -1258,6 +1351,9 @@ def render_screen(
         lines = _overlay_modal(lines, modal, width, height, s)
     elif state.mode is TuiMode.CONFIRM_APPLY:
         modal = _render_confirm_apply_modal(state, width, height, s)
+        lines = _overlay_modal(lines, modal, width, height, s)
+    elif state.mode is TuiMode.APPLYING:
+        modal = _render_applying_modal(state, width, height, s)
         lines = _overlay_modal(lines, modal, width, height, s)
     elif state.mode is TuiMode.RESULT_SUMMARY:
         modal = _render_result_summary_modal(state, width, height, s)

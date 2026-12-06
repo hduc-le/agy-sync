@@ -10,7 +10,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import suppress
 from datetime import datetime, timezone
 from pathlib import Path
@@ -44,6 +44,7 @@ from agy_sync.models import (
     StorePaths,
     SyncAction,
     SyncPlan,
+    SyncProgress,
     SyncResult,
 )
 from agy_sync.protobuf import (
@@ -1005,6 +1006,7 @@ def execute_sync_plan(
     live_rpc: bool = False,
     allow_live: bool = False,
     backup: bool = True,
+    on_progress: Callable[[SyncProgress], None] | None = None,
 ) -> SyncResult:
     """Execute a SyncPlan safely. When dry_run=True, performs ZERO filesystem writes."""
     if dry_run:
@@ -1046,6 +1048,35 @@ def execute_sync_plan(
     outcomes: list[ActionOutcome] = []
     ledger_dirty = False
 
+    total_actions = len(writable)
+    total_nodes = sum(len(a.source_tree.all_sessions()) for a in writable)
+    completed_actions = 0
+    completed_nodes = 0
+    cumulative_bytes = 0
+    succeeded_count = 0
+    failed_count = 0
+    recent_items: list[tuple[bool, str]] = []
+
+    def _emit(current_action: SyncAction | None, stage: str) -> None:
+        if on_progress is None:
+            return
+        on_progress(
+            SyncProgress(
+                completed_actions=completed_actions,
+                total_actions=total_actions,
+                completed_nodes=completed_nodes,
+                total_nodes=total_nodes,
+                current_action=current_action,
+                stage=stage,
+                bytes_written=cumulative_bytes,
+                succeeded_count=succeeded_count,
+                failed_count=failed_count,
+                recent_items=tuple(recent_items[-8:]),
+            )
+        )
+
+    _emit(writable[0], "Preparing sync...")
+
     for action in writable:
         target_store = action.target_store
         src_dir = plan.paths.dir_for(action.source_store)
@@ -1053,9 +1084,18 @@ def execute_sync_plan(
         use_live_rpc = (
             target_store is StoreKind.DESKTOP and live_rpc and plan.daemon_status.desktop_running
         )
+        sessions_in_tree = action.source_tree.all_sessions()
+        tree_node_count = len(sessions_in_tree)
+        nodes_done_for_action = 0
+        arrow = "CLI->Desk" if action.direction is Direction.CLI_TO_DESKTOP else "Desk->CLI"
+        short_label = (
+            f"{arrow} {action.source_session_id[:8]}->{action.target_session_id[:8]} "
+            f"{action.title or '(untitled)'}"
+        )
 
         try:
             if backup and not use_live_rpc and target_store not in backed_up_stores:
+                _emit(action, f"Snapshotting {target_store.value} summary indexes...")
                 _snapshot_target_indexes(dst_dir, target_store, backup_root, stamp)
                 backed_up_stores.add(target_store)
 
@@ -1064,12 +1104,14 @@ def execute_sync_plan(
             mtimes_sec: dict[str, int] = {}
             total_bytes = 0
 
-            for session in action.source_tree.all_sessions():
+            for node_idx, session in enumerate(sessions_in_tree, start=1):
                 src_cid = session.session_id
                 dst_cid = action.id_map[src_cid]
                 is_root = src_cid == action.source_tree.root.session_id
                 src_db = session.db_path or (src_dir / "conversations" / f"{src_cid}.db")
                 dst_db = dst_dir / "conversations" / f"{dst_cid}.db"
+                node_kind = "root" if is_root else f"subagent {node_idx - 1}/{tree_node_count - 1}"
+                _emit(action, f"Backing up & transforming {node_kind} ({src_cid[:8]})...")
 
                 if backup and action.kind is ActionKind.UPDATE and dst_db.is_file():
                     backup_conv_db = (
@@ -1086,7 +1128,7 @@ def execute_sync_plan(
                     if is_root and action.direction is Direction.CLI_TO_DESKTOP and action.title
                     else None
                 )
-                total_bytes += _backup_and_transform_conv_db(
+                node_bytes = _backup_and_transform_conv_db(
                     src_db_path=src_db,
                     dst_db_path=dst_db,
                     dst_cid=dst_cid,
@@ -1098,13 +1140,13 @@ def execute_sync_plan(
                     ensure_title=ensure_title,
                 )
 
-                total_bytes += _copy_brain_dir(
+                node_bytes += _copy_brain_dir(
                     src_dir / "brain" / src_cid,
                     dst_dir / "brain" / dst_cid,
                     id_map=action.id_map,
                     replacements=replacements,
                 )
-                total_bytes += _sync_annotations_file(
+                node_bytes += _sync_annotations_file(
                     src_store_dir=src_dir,
                     dst_store_dir=dst_dir,
                     src_cid=src_cid,
@@ -1113,6 +1155,8 @@ def execute_sync_plan(
                     is_root=is_root,
                     replacements=replacements,
                 )
+                total_bytes += node_bytes
+                cumulative_bytes += node_bytes
 
                 raw_summaries[dst_cid] = transform_raw_summary(
                     session.raw_summary,
@@ -1125,13 +1169,18 @@ def execute_sync_plan(
                     step_count=session.step_count,
                 )
                 mtimes_sec[dst_cid] = int(dst_db.stat().st_mtime)
+                nodes_done_for_action += 1
+                completed_nodes += 1
+                _emit(action, f"Synced {node_kind} ({node_idx}/{tree_node_count})")
 
             if use_live_rpc:
+                _emit(action, "Registering session via Live RPC...")
                 active = plan.daemon_status.active_daemons(StoreKind.DESKTOP)
                 if not active:
                     raise RuntimeError("No active Desktop daemon found for --live-rpc")
                 _register_via_live_rpc(active[0], action)
             else:
+                _emit(action, f"Updating {target_store.value} summary DB & proto cache...")
                 _upsert_summary_db(
                     dst_store_dir=dst_dir,
                     target_store=target_store,
@@ -1139,13 +1188,15 @@ def execute_sync_plan(
                     raw_summaries=raw_summaries,
                 )
                 proto_cache_path = dst_dir / target_store.proto_cache_name
-                total_bytes += update_proto_cache(
+                cache_bytes = update_proto_cache(
                     proto_cache_path,
                     raw_summaries,
                     mtimes_sec=mtimes_sec if target_store is StoreKind.DESKTOP else None,
                 )
+                total_bytes += cache_bytes
+                cumulative_bytes += cache_bytes
 
-            for session in action.source_tree.all_sessions():
+            for session in sessions_in_tree:
                 src_cid = session.session_id
                 dst_cid = action.id_map[src_cid]
                 dst_db = dst_dir / "conversations" / f"{dst_cid}.db"
@@ -1195,6 +1246,10 @@ def execute_sync_plan(
                     bytes_written=total_bytes,
                 )
             )
+            completed_actions += 1
+            succeeded_count += 1
+            recent_items.append((True, short_label))
+            _emit(action, f"Completed {completed_actions}/{total_actions}")
         except Exception as exc:
             outcomes.append(
                 ActionOutcome(
@@ -1204,10 +1259,17 @@ def execute_sync_plan(
                     error=str(exc),
                 )
             )
+            completed_nodes += max(0, tree_node_count - nodes_done_for_action)
+            completed_actions += 1
+            failed_count += 1
+            recent_items.append((False, f"{short_label}: {exc}"))
+            _emit(action, f"Failed ({completed_actions}/{total_actions}): {exc}")
 
     if ledger_dirty:
+        _emit(None, "Saving sync ledger...")
         ledger.save(state_file)
 
+    _emit(None, "Done")
     return SyncResult(
         plan=plan,
         dry_run=False,
