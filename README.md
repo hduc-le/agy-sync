@@ -161,6 +161,13 @@ agy-sync plan --direction both --json
 agy-sync status --json
 ```
 
+**Clone a session as a brand-new standalone session** (fresh UUIDv4s for root, subagents, and trajectory ID; does not modify existing mirrors or the sync ledger):
+
+```bash
+agy-sync sync --direction desktop-to-cli -s <uuid-or-prefix> --as-new --apply
+agy-sync sync --direction cli-to-desktop -s <uuid-or-prefix> --as-new --apply --live-rpc
+```
+
 **Force re-syncing up-to-date or diverged mirrors:**
 
 ```bash
@@ -188,11 +195,12 @@ agy-sync plan --cli-dir /path/to/antigravity-cli --app-dir /path/to/antigravity 
 | Flag | Applies to | Description |
 | :--- | :--- | :--- |
 | `-d, --direction {cli-to-desktop,desktop-to-cli,both}` | `tui`, `plan`, `sync` | Sync direction (default: `both`) |
-| `-s, --session <uuid>` | `plan`, `sync` | Filter to specific root conversation UUID(s); repeatable |
+| `-s, --session <uuid>` | `plan`, `sync` | Filter to specific root conversation UUID or unambiguous prefix; repeatable |
 | `-p, --project <id-or-name>` | `tui`, `plan`, `sync` | Override target Desktop project for `cli-to-desktop` |
 | `-n, --dry-run` | `sync` | Plan only with zero writes (default when `--apply` is omitted) |
 | `--apply` | `sync` | Execute the planned writes |
 | `--force` | `plan`, `sync` | Re-sync up-to-date mirrors or overwrite diverged mirrors |
+| `--as-new` | `plan`, `sync` | Clone targeted `--session`(s) as brand-new standalone session(s) with fresh UUIDs (requires single `--direction` and `--session`; leaves ledger untouched) |
 | `--live-rpc` | `sync` | Sync summaries to a running Desktop daemon via live RPC |
 | `--allow-live` | `sync` | Allow writing to the CLI store when a CLI daemon is active |
 | `--no-backup` | `sync` | Skip pre-write snapshots of target index files |

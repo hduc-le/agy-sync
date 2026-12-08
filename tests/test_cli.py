@@ -194,3 +194,71 @@ def test_format_title_truncates_with_ellipsis() -> None:
     assert len(formatted) <= 60
     assert formatted.endswith("...")
     assert not formatted.endswith(" ...")
+
+
+def test_cli_as_new_validation_and_clone_output(
+    isolated_paths: StorePaths,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cid = _seed_one_cli_session(isolated_paths)
+
+    rc_both = main(
+        [
+            "plan",
+            "--direction",
+            "both",
+            "-s",
+            cid,
+            "--as-new",
+            *_path_args(isolated_paths),
+        ]
+    )
+    assert rc_both == 2
+    assert "single direction" in capsys.readouterr().err
+
+    rc_no_session = main(
+        [
+            "sync",
+            "--direction",
+            "cli-to-desktop",
+            "--as-new",
+            *_path_args(isolated_paths),
+        ]
+    )
+    assert rc_no_session == 2
+    assert "--session" in capsys.readouterr().err
+
+    rc_plan = main(
+        [
+            "plan",
+            "--direction",
+            "cli-to-desktop",
+            "-s",
+            cid[:8],
+            "--as-new",
+            *_path_args(isolated_paths),
+        ]
+    )
+    assert rc_plan == 0
+    plan_txt = capsys.readouterr().out
+    assert "[clone]" in plan_txt
+
+    rc_apply = main(
+        [
+            "sync",
+            "--direction",
+            "cli-to-desktop",
+            "-s",
+            cid[:8],
+            "--as-new",
+            "--apply",
+            "--json",
+            *_path_args(isolated_paths),
+        ]
+    )
+    assert rc_apply == 0
+    res_data = json.loads(capsys.readouterr().out)
+    assert res_data["succeeded"] is True
+    assert res_data["applied_count"] == 1
+    assert res_data["outcomes"][0]["is_clone"] is True
+    assert not isolated_paths.resolved_state_file().exists()

@@ -88,6 +88,14 @@ def _add_plan_args(parser: argparse.ArgumentParser) -> None:
         help="Re-sync up-to-date sessions or overwrite diverged mirrors",
     )
     parser.add_argument(
+        "--as-new",
+        action="store_true",
+        help=(
+            "Clone targeted --session(s) as brand-new standalone session(s) with fresh "
+            "UUIDs (requires single --direction and --session; leaves ledger untouched)"
+        ),
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         dest="as_json",
@@ -214,6 +222,7 @@ def _serialize_action(action: SyncAction) -> dict[str, Any]:
         "target_project_id": action.target_project_id,
         "target_project_name": action.target_project_name,
         "is_back_sync": action.is_back_sync,
+        "is_clone": action.is_clone,
         "reason": action.reason,
         "warnings": list(action.warnings),
     }
@@ -259,6 +268,7 @@ def _serialize_result(result: SyncResult) -> dict[str, Any]:
                 "target_session_id": o.action.target_session_id,
                 "kind": o.action.kind.value,
                 "is_back_sync": o.action.is_back_sync,
+                "is_clone": o.action.is_clone,
                 "applied": o.applied,
                 "success": o.success,
                 "bytes_written": o.bytes_written,
@@ -317,8 +327,9 @@ def _print_plan(plan: SyncPlan, *, dry_run: bool) -> None:
         src_short = action.source_session_id[:8]
         dst_short = action.target_session_id[:8]
         back_sync_str = " [back-sync]" if action.is_back_sync else ""
+        clone_str = " [clone]" if action.is_clone else ""
         print(
-            f"  [{tag:10s}] {arrow:14s} {src_short} -> {dst_short}{back_sync_str} "
+            f"  [{tag:10s}] {arrow:14s} {src_short} -> {dst_short}{back_sync_str}{clone_str} "
             f"steps={action.source_tree.root.step_count}{desc_str}{proj_str} | {title_short}"
         )
         if (
@@ -436,13 +447,18 @@ def _cmd_plan(args: argparse.Namespace) -> int:
     paths = _resolve_paths(args)
     direction = Direction(args.direction)
     session_filter = set(args.sessions) if args.sessions else None
-    plan = build_sync_plan(
-        paths,
-        direction,
-        session_ids=session_filter,
-        project_override=args.project,
-        force=args.force,
-    )
+    try:
+        plan = build_sync_plan(
+            paths,
+            direction,
+            session_ids=session_filter,
+            project_override=args.project,
+            force=args.force,
+            as_new=bool(args.as_new),
+        )
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
     if args.as_json:
         print(json.dumps(_serialize_plan(plan), indent=2))
     else:
@@ -456,13 +472,18 @@ def _cmd_sync(args: argparse.Namespace) -> int:
     session_filter = set(args.sessions) if args.sessions else None
     dry_run = not bool(args.apply)
 
-    plan = build_sync_plan(
-        paths,
-        direction,
-        session_ids=session_filter,
-        project_override=args.project,
-        force=args.force,
-    )
+    try:
+        plan = build_sync_plan(
+            paths,
+            direction,
+            session_ids=session_filter,
+            project_override=args.project,
+            force=args.force,
+            as_new=bool(args.as_new),
+        )
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
     result = execute_sync_plan(
         plan,
         dry_run=dry_run,
