@@ -2,7 +2,7 @@
 
 All notable changes to `agy-sync` are documented in this file.
 
-## [Unreleased]
+## [0.4.0] - 2026-12-08
 
 ### Added
 - `--as-new` flag on `plan` and `sync` (plus `[c] Clone as new` toggle in the TUI Confirm Apply modal) to clone targeted session(s) as brand-new standalone sessions with fresh random UUIDv4s (root, subagents, and `trajectory_id`) without touching existing mirrors or `state.json` lineage records.
