@@ -232,6 +232,7 @@ class SyncAction:
     target_folder_uri: str = ""
     warnings: tuple[str, ...] = ()
     is_back_sync: bool = False
+    is_clone: bool = False
 
     @property
     def needs_write(self) -> bool:

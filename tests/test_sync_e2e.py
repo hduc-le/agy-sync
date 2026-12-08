@@ -10,6 +10,8 @@ import sqlite3
 import threading
 from typing import Any
 
+import pytest
+
 from agy_sync.discovery import build_session_trees, discover_store_sessions
 from agy_sync.mapper import map_cid
 from agy_sync.models import ActionKind, Direction, StoreKind, StorePaths
@@ -873,4 +875,95 @@ def test_sync_rewrites_swarm_metadata_uuids_and_paths(isolated_paths: StorePaths
     assert restored_swarm["swarm_id"] == root_cid
     assert restored_members["members"]["coordinator"]["conversation_id"] == root_cid
     assert restored_members["members"]["worker-a"]["conversation_id"] == child_cid
+
+
+def test_clone_as_new_creates_standalone_sessions_and_preserves_ledger(
+    isolated_paths: StorePaths,
+) -> None:
+    paths = isolated_paths
+    root_cid, child_cid, grand_cid = _seed_cli_tree(paths)
+
+    # First perform a normal CLI -> Desktop sync so an origin<->mirror ledger record exists.
+    first_plan = build_sync_plan(paths, Direction.CLI_TO_DESKTOP)
+    first_res = execute_sync_plan(first_plan, dry_run=False)
+    assert first_res.succeeded is True
+    assert first_res.applied_count == 1
+
+    desktop_mirror_cid = map_cid(root_cid, Direction.CLI_TO_DESKTOP)
+    state_file = paths.resolved_state_file()
+    ledger_before = state_file.read_text(encoding="utf-8")
+    desktop_before = snapshot_tree(paths.app_dir)
+
+    # Clone Desktop mirror -> CLI as a brand-new standalone session using an 8-char prefix.
+    clone_plan_1 = build_sync_plan(
+        paths,
+        Direction.DESKTOP_TO_CLI,
+        session_ids={desktop_mirror_cid[:8]},
+        as_new=True,
+    )
+    assert len(clone_plan_1.actions) == 1
+    act_1 = clone_plan_1.actions[0]
+    assert act_1.kind is ActionKind.CREATE
+    assert act_1.is_clone is True
+    assert act_1.is_back_sync is False
+    clone_root_1 = act_1.target_session_id
+    assert clone_root_1 not in {root_cid, desktop_mirror_cid}
+    assert len(act_1.id_map) == 3
+    assert set(act_1.id_map.values()).isdisjoint({root_cid, child_cid, grand_cid})
+
+    res_1 = execute_sync_plan(clone_plan_1, dry_run=False)
+    assert res_1.succeeded is True
+    assert res_1.applied_count == 1
+
+    # Source Desktop store and existing sync ledger must remain byte-for-byte untouched.
+    assert snapshot_tree(paths.app_dir) == desktop_before
+    assert state_file.read_text(encoding="utf-8") == ledger_before
+
+    # Verify cloned DB has fresh cascade_id, fresh trajectory_id, source=17, and passes integrity.
+    clone_db_1 = paths.cli_dir / "conversations" / f"{clone_root_1}.db"
+    assert clone_db_1.is_file()
+    with readonly_connection(clone_db_1) as conn:
+        assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        orig_tid = None
+        with readonly_connection(
+            paths.app_dir / "conversations" / f"{desktop_mirror_cid}.db"
+        ) as src_conn:
+            orig_tid = src_conn.execute("SELECT trajectory_id FROM trajectory_meta").fetchone()[0]
+        cloned_tid, cloned_cid, cloned_src = conn.execute(
+            "SELECT trajectory_id, cascade_id, source FROM trajectory_meta"
+        ).fetchone()
+        assert cloned_cid == clone_root_1
+        assert cloned_src == 17
+        assert cloned_tid != orig_tid
+
+    # Cloning a second time produces a second distinct standalone clone without overwriting #1.
+    clone_plan_2 = build_sync_plan(
+        paths,
+        Direction.DESKTOP_TO_CLI,
+        session_ids={desktop_mirror_cid},
+        as_new=True,
+    )
+    clone_root_2 = clone_plan_2.actions[0].target_session_id
+    assert clone_root_2 not in {root_cid, desktop_mirror_cid, clone_root_1}
+    res_2 = execute_sync_plan(clone_plan_2, dry_run=False)
+    assert res_2.succeeded is True
+    assert (paths.cli_dir / "conversations" / f"{clone_root_2}.db").is_file()
+    assert state_file.read_text(encoding="utf-8") == ledger_before
+
+
+def test_clone_as_new_validation_errors(isolated_paths: StorePaths) -> None:
+    with pytest.raises(ValueError, match="single direction"):
+        build_sync_plan(
+            isolated_paths,
+            Direction.BIDIRECTIONAL,
+            session_ids={"11111111-0000-4000-8000-000000000001"},
+            as_new=True,
+        )
+    with pytest.raises(ValueError, match="at least one --session"):
+        build_sync_plan(
+            isolated_paths,
+            Direction.CLI_TO_DESKTOP,
+            session_ids=None,
+            as_new=True,
+        )
 

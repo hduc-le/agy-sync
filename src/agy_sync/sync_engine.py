@@ -10,6 +10,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+import uuid
 from collections.abc import Callable, Mapping
 from contextlib import suppress
 from datetime import datetime, timezone
@@ -163,6 +164,31 @@ def _resolve_target_project(
     return pid, pname, uri, pid == "outside-of-project"
 
 
+def _matches_session_filter(session_id: str, session_ids: set[str] | None) -> bool:
+    """Match a full UUID or unambiguous prefix against user-supplied session filters."""
+    if session_ids is None:
+        return True
+    if session_id in session_ids:
+        return True
+    sid_lower = session_id.lower()
+    return any(
+        bool(token) and sid_lower.startswith(token.strip().lower())
+        for token in session_ids
+    )
+
+
+def _allocate_clone_id_map(tree: SessionTree, used_cids: set[str]) -> dict[str, str]:
+    """Allocate fresh, collision-free UUIDv4 identifiers for every node in a SessionTree."""
+    id_map: dict[str, str] = {}
+    for session in tree.all_sessions():
+        new_cid = str(uuid.uuid4())
+        while new_cid in used_cids:
+            new_cid = str(uuid.uuid4())
+        used_cids.add(new_cid)
+        id_map[session.session_id] = new_cid
+    return id_map
+
+
 def _plan_single_direction(
     *,
     single_dir: Direction,
@@ -176,11 +202,13 @@ def _plan_single_direction(
     session_ids: set[str] | None,
     project_override: str | None,
     force: bool,
+    as_new: bool = False,
 ) -> tuple[list[SyncAction], set[str], set[str]]:
     src_store = single_dir.source_store
     dst_store = single_dir.target_store
 
     all_dst_cids = set(dst_discovery.sessions.keys()) | extra_dst_cids
+    used_clone_cids = set(src_discovery.sessions.keys()) | all_dst_cids
     reverse_mirrors = build_reverse_mirror_map(all_dst_cids, single_dir)
 
     trees = build_session_trees(src_discovery)
@@ -190,35 +218,45 @@ def _plan_single_direction(
 
     for tree in trees:
         root = tree.root
-        if session_ids is not None and root.session_id not in session_ids:
+        if not _matches_session_filter(root.session_id, session_ids):
             continue
 
-        id_map, is_back_sync = resolve_tree_id_map(
-            tree,
-            single_dir,
-            reverse_mirrors=reverse_mirrors,
-            ledger=ledger,
-        )
-        target_cid = id_map[root.session_id]
-
-        if root.session_id in handled_src_cids:
-            kind = ActionKind.SKIP
-            reason = f"already planned in {single_dir.reversed.value} in this run"
+        if as_new:
+            id_map = _allocate_clone_id_map(tree, used_clone_cids)
+            is_back_sync = False
+            is_clone = True
+            target_cid = id_map[root.session_id]
+            kind = ActionKind.CREATE
+            reason = "clone as new standalone session"
             warnings: tuple[str, ...] = ()
-        elif root.session_id in conflicted_src_cids:
-            kind = ActionKind.SKIP
-            reason = f"conflict already reported in {single_dir.reversed.value} for this pair"
-            warnings = ()
         else:
-            kind, reason, warnings = classify_tree(
+            id_map, is_back_sync = resolve_tree_id_map(
                 tree,
                 single_dir,
-                dst_sessions=dst_discovery.sessions,
                 reverse_mirrors=reverse_mirrors,
                 ledger=ledger,
-                id_map=id_map,
-                force=force,
             )
+            is_clone = False
+            target_cid = id_map[root.session_id]
+
+            if root.session_id in handled_src_cids:
+                kind = ActionKind.SKIP
+                reason = f"already planned in {single_dir.reversed.value} in this run"
+                warnings = ()
+            elif root.session_id in conflicted_src_cids:
+                kind = ActionKind.SKIP
+                reason = f"conflict already reported in {single_dir.reversed.value} for this pair"
+                warnings = ()
+            else:
+                kind, reason, warnings = classify_tree(
+                    tree,
+                    single_dir,
+                    dst_sessions=dst_discovery.sessions,
+                    reverse_mirrors=reverse_mirrors,
+                    ledger=ledger,
+                    id_map=id_map,
+                    force=force,
+                )
 
         target_project_id, target_project_name, target_folder_uri, warn_outside = (
             _resolve_target_project(
@@ -256,11 +294,12 @@ def _plan_single_direction(
                 target_folder_uri=target_folder_uri,
                 warnings=warnings,
                 is_back_sync=is_back_sync,
+                is_clone=is_clone,
             )
         )
 
     for legacy_cid in src_discovery.legacy_pb_ids:
-        if session_ids is not None and legacy_cid not in session_ids:
+        if not _matches_session_filter(legacy_cid, session_ids):
             continue
         placeholder = SessionSummary(
             session_id=legacy_cid,
@@ -299,8 +338,20 @@ def build_sync_plan(
     session_ids: set[str] | None = None,
     project_override: str | None = None,
     force: bool = False,
+    as_new: bool = False,
 ) -> SyncPlan:
     """Compute a complete, strictly read-only SyncPlan with zero filesystem writes."""
+    if as_new:
+        if direction is Direction.BIDIRECTIONAL:
+            raise ValueError(
+                "--as-new requires a single direction "
+                "(--direction cli-to-desktop or --direction desktop-to-cli)"
+            )
+        if not session_ids:
+            raise ValueError(
+                "--as-new requires at least one --session <uuid> to prevent bulk duplication"
+            )
+
     projects = discover_projects(paths.config_dir)
     cli_discovery = discover_store_sessions(paths.cli_dir, StoreKind.CLI)
     desktop_discovery = discover_store_sessions(paths.app_dir, StoreKind.DESKTOP)
@@ -323,6 +374,7 @@ def build_sync_plan(
             session_ids=session_ids,
             project_override=project_override,
             force=force,
+            as_new=as_new,
         )
         actions.extend(dir_actions)
     elif direction is Direction.DESKTOP_TO_CLI:
@@ -338,6 +390,7 @@ def build_sync_plan(
             session_ids=session_ids,
             project_override=None,
             force=force,
+            as_new=as_new,
         )
         actions.extend(dir_actions)
     else:
@@ -413,7 +466,8 @@ def _backup_and_transform_conv_db(
     target_folder_uri: str,
     replacements: Mapping[bytes, bytes],
     ensure_title: str | None,
-) -> int:
+    clone_trajectory_id: bool = False,
+) -> tuple[int, dict[bytes, bytes]]:
     """WAL-safe backup + in-temp transform + integrity check + atomic os.replace."""
     dst_db_path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(
@@ -423,6 +477,7 @@ def _backup_and_transform_conv_db(
     )
     os.close(fd)
     tmp_path = Path(tmp_name)
+    effective_replacements: dict[bytes, bytes] = dict(replacements)
 
     try:
         with readonly_connection(src_db_path, timeout=10.0) as src_conn:
@@ -437,11 +492,28 @@ def _backup_and_transform_conv_db(
                 }
 
                 if "trajectory_meta" in tables:
-                    dst_conn.execute(
-                        "UPDATE trajectory_meta SET cascade_id = ?, source = ?, "
-                        "trajectory_type = COALESCE(trajectory_type, 4)",
-                        (dst_cid, target_store.trajectory_source_int),
-                    )
+                    if clone_trajectory_id:
+                        rows = dst_conn.execute(
+                            "SELECT rowid, trajectory_id FROM trajectory_meta"
+                        ).fetchall()
+                        for rowid, old_tid in rows:
+                            new_tid = str(uuid.uuid4())
+                            if isinstance(old_tid, str) and old_tid:
+                                effective_replacements[old_tid.encode("utf-8")] = new_tid.encode(
+                                    "utf-8"
+                                )
+                            dst_conn.execute(
+                                "UPDATE trajectory_meta SET trajectory_id = ?, cascade_id = ?, "
+                                "source = ?, trajectory_type = COALESCE(trajectory_type, 4) "
+                                "WHERE rowid = ?",
+                                (new_tid, dst_cid, target_store.trajectory_source_int, rowid),
+                            )
+                    else:
+                        dst_conn.execute(
+                            "UPDATE trajectory_meta SET cascade_id = ?, source = ?, "
+                            "trajectory_type = COALESCE(trajectory_type, 4)",
+                            (dst_cid, target_store.trajectory_source_int),
+                        )
 
                 if "trajectory_metadata_blob" in tables:
                     rows = dst_conn.execute(
@@ -454,7 +526,7 @@ def _backup_and_transform_conv_db(
                             id_map=id_map,
                             target_project_id=target_project_id,
                             target_folder_uri=target_folder_uri,
-                            replacements=replacements,
+                            replacements=effective_replacements,
                         )
                         dst_conn.execute(
                             "UPDATE trajectory_metadata_blob SET data = ? WHERE id = ?",
@@ -496,7 +568,7 @@ def _backup_and_transform_conv_db(
                                 if col == "step_payload" and step_format != 0:
                                     continue
                                 orig_b = bytes(raw_val)
-                                new_b = _rewrite_blob_safe(orig_b, replacements)
+                                new_b = _rewrite_blob_safe(orig_b, effective_replacements)
                                 if new_b is not None and new_b != orig_b:
                                     updates[col] = new_b
                             if updates:
@@ -549,7 +621,7 @@ def _backup_and_transform_conv_db(
                         if not isinstance(data, (bytes, bytearray)) or not data:
                             continue
                         orig_b = bytes(data)
-                        new_b = _rewrite_blob_safe(orig_b, replacements)
+                        new_b = _rewrite_blob_safe(orig_b, effective_replacements)
                         if new_b is not None and new_b != orig_b:
                             dst_conn.execute(
                                 f"UPDATE {tbl} SET data = ? WHERE idx = ?",
@@ -565,7 +637,7 @@ def _backup_and_transform_conv_db(
 
         size = tmp_path.stat().st_size
         os.replace(tmp_path, dst_db_path)
-        return size
+        return size, effective_replacements
     except BaseException:
         tmp_path.unlink(missing_ok=True)
         raise
@@ -1128,7 +1200,7 @@ def execute_sync_plan(
                     if is_root and action.direction is Direction.CLI_TO_DESKTOP and action.title
                     else None
                 )
-                node_bytes = _backup_and_transform_conv_db(
+                node_bytes, node_replacements = _backup_and_transform_conv_db(
                     src_db_path=src_db,
                     dst_db_path=dst_db,
                     dst_cid=dst_cid,
@@ -1138,13 +1210,14 @@ def execute_sync_plan(
                     target_folder_uri=action.target_folder_uri,
                     replacements=replacements,
                     ensure_title=ensure_title,
+                    clone_trajectory_id=action.is_clone,
                 )
 
                 node_bytes += _copy_brain_dir(
                     src_dir / "brain" / src_cid,
                     dst_dir / "brain" / dst_cid,
                     id_map=action.id_map,
-                    replacements=replacements,
+                    replacements=node_replacements,
                 )
                 node_bytes += _sync_annotations_file(
                     src_store_dir=src_dir,
@@ -1153,7 +1226,7 @@ def execute_sync_plan(
                     dst_cid=dst_cid,
                     title=action.title if is_root else session.title,
                     is_root=is_root,
-                    replacements=replacements,
+                    replacements=node_replacements,
                 )
                 total_bytes += node_bytes
                 cumulative_bytes += node_bytes
@@ -1165,7 +1238,7 @@ def execute_sync_plan(
                     id_map=action.id_map,
                     target_project_id=action.target_project_id,
                     target_folder_uri=action.target_folder_uri,
-                    replacements=replacements,
+                    replacements=node_replacements,
                     step_count=session.step_count,
                 )
                 mtimes_sec[dst_cid] = int(dst_db.stat().st_mtime)
@@ -1196,47 +1269,48 @@ def execute_sync_plan(
                 total_bytes += cache_bytes
                 cumulative_bytes += cache_bytes
 
-            for session in sessions_in_tree:
-                src_cid = session.session_id
-                dst_cid = action.id_map[src_cid]
-                dst_db = dst_dir / "conversations" / f"{dst_cid}.db"
-                dst_mtime_ns = (
-                    dst_db.stat().st_mtime_ns if dst_db.is_file() else session.db_mtime_ns
-                )
+            if not action.is_clone:
+                for session in sessions_in_tree:
+                    src_cid = session.session_id
+                    dst_cid = action.id_map[src_cid]
+                    dst_db = dst_dir / "conversations" / f"{dst_cid}.db"
+                    dst_mtime_ns = (
+                        dst_db.stat().st_mtime_ns if dst_db.is_file() else session.db_mtime_ns
+                    )
 
-                existing_as_mirror = ledger.get_by_mirror(action.source_store, src_cid)
-                is_node_reverse_mapped = (
-                    dst_cid != map_cid(src_cid, action.direction)
-                    and map_cid(dst_cid, action.direction.reversed) == src_cid
-                )
-                if (
-                    existing_as_mirror is not None
-                    and existing_as_mirror.origin_store == target_store.value
-                    and existing_as_mirror.origin_cid == dst_cid
-                ) or is_node_reverse_mapped:
-                    root_origin_cid = (
-                        action.target_session_id
-                        if action.is_back_sync
-                        else action.source_tree.root.session_id
+                    existing_as_mirror = ledger.get_by_mirror(action.source_store, src_cid)
+                    is_node_reverse_mapped = (
+                        dst_cid != map_cid(src_cid, action.direction)
+                        and map_cid(dst_cid, action.direction.reversed) == src_cid
                     )
-                    ledger.record_back_sync(
-                        mirror=session,
-                        origin_store=target_store,
-                        origin_cid=dst_cid,
-                        origin_mtime_ns=dst_mtime_ns,
-                        tree_root_origin_cid=root_origin_cid,
-                        target_project_id=action.target_project_id,
-                    )
-                else:
-                    ledger.record_sync(
-                        origin=session,
-                        mirror_store=target_store,
-                        mirror_cid=dst_cid,
-                        tree_root_origin_cid=action.source_tree.root.session_id,
-                        target_project_id=action.target_project_id,
-                        mirror_mtime_ns=dst_mtime_ns,
-                    )
-            ledger_dirty = True
+                    if (
+                        existing_as_mirror is not None
+                        and existing_as_mirror.origin_store == target_store.value
+                        and existing_as_mirror.origin_cid == dst_cid
+                    ) or is_node_reverse_mapped:
+                        root_origin_cid = (
+                            action.target_session_id
+                            if action.is_back_sync
+                            else action.source_tree.root.session_id
+                        )
+                        ledger.record_back_sync(
+                            mirror=session,
+                            origin_store=target_store,
+                            origin_cid=dst_cid,
+                            origin_mtime_ns=dst_mtime_ns,
+                            tree_root_origin_cid=root_origin_cid,
+                            target_project_id=action.target_project_id,
+                        )
+                    else:
+                        ledger.record_sync(
+                            origin=session,
+                            mirror_store=target_store,
+                            mirror_cid=dst_cid,
+                            tree_root_origin_cid=action.source_tree.root.session_id,
+                            target_project_id=action.target_project_id,
+                            mirror_mtime_ns=dst_mtime_ns,
+                        )
+                ledger_dirty = True
 
             outcomes.append(
                 ActionOutcome(

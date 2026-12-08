@@ -698,6 +698,7 @@ def _render_footer(state: TuiState, width: int, s: _Style) -> str:
             ("l", "Live RPC"),
             ("w", "Allow Live"),
             ("F", "Force"),
+            ("c", "Clone new"),
             ("b", "Backup"),
             ("y", "Confirm"),
             ("Esc", "Cancel"),
@@ -982,6 +983,13 @@ def _render_confirm_apply_modal(state: TuiState, width: int, height: int, s: _St
             state.opt_force,
             "Force overwrite",
             "overwrite conflicts & re-sync up-to-date",
+            s,
+        ),
+        _toggle_row(
+            "c",
+            state.opt_as_new,
+            "Clone as new",
+            "create standalone copy with fresh UUIDs",
             s,
         ),
         _toggle_row(

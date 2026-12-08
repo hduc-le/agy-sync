@@ -355,6 +355,7 @@ class TuiState:
     opt_live_rpc: bool = False
     opt_allow_live: bool = False
     opt_force: bool = False
+    opt_as_new: bool = False
     opt_backup: bool = True
     mode: TuiMode = TuiMode.BROWSE
     modal_cursor: int = 0
@@ -405,8 +406,10 @@ class TuiState:
         self,
         actions: Sequence[SyncAction] | None = None,
     ) -> list[SyncAction]:
-        """Return actions that will write under the current opt_force setting."""
+        """Return actions that will write under the current opt_force / opt_as_new setting."""
         pool = self.target_actions() if actions is None else list(actions)
+        if self.opt_as_new:
+            return [a for a in pool if a.id_map]
         if self.opt_force:
             return [
                 a
@@ -541,6 +544,7 @@ def _open_confirm_apply(state: TuiState) -> None:
         state.status_banner = "No sessions to apply"
         return
     state.opt_live_rpc = _default_live_rpc(state.plan, targets)
+    state.opt_as_new = False
     state.mode = TuiMode.CONFIRM_APPLY
     state.modal_scroll = 0
     state.status_banner = ""
@@ -819,6 +823,9 @@ def _handle_confirm_apply(state: TuiState, k: str) -> str | None:
         return None
     if k == "F":
         state.opt_force = not state.opt_force
+        return None
+    if k == "c":
+        state.opt_as_new = not state.opt_as_new
         return None
     if k == "b":
         state.opt_backup = not state.opt_backup

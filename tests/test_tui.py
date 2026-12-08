@@ -1071,3 +1071,40 @@ def test_tui_apply_renders_live_progress_bar_frames(isolated_paths: StorePaths) 
     assert captured_pcts == sorted(captured_pcts)
     assert any("Applying Sync" in f and "█" in f for f in captured_frames)
     assert any("100%" in f for f in captured_frames)
+
+
+def test_tui_confirm_apply_clone_as_new_toggle(isolated_paths: StorePaths) -> None:
+    paths = isolated_paths
+    cli_1 = "c1000000-0000-4000-8000-000000000001"
+    _seed_session(paths, store=StoreKind.CLI, cid=cli_1, title="Cloneable Session", step_count=3)
+
+    # First sync normally so the mirror exists and is up-to-date.
+    init_plan = build_sync_plan(paths, Direction.CLI_TO_DESKTOP)
+    init_res = execute_sync_plan(init_plan, dry_run=False)
+    assert init_res.succeeded is True
+    desk_mirror = map_cid(cli_1, Direction.CLI_TO_DESKTOP)
+
+    state = load_tui_state(paths, direction=Direction.BIDIRECTIONAL)
+    state.selected_keys = {(Direction.DESKTOP_TO_CLI.value, desk_mirror)}
+    assert handle_key(state, "x") is None
+    assert state.mode is TuiMode.CONFIRM_APPLY
+    assert state.opt_as_new is False
+    assert state.effective_writable_actions() == []
+
+    # Toggle [c] Clone as new ON -> now writable as a fresh standalone CLI session.
+    assert handle_key(state, "c") is None
+    assert state.opt_as_new is True
+    assert len(state.effective_writable_actions()) == 1
+    modal_frame = render_screen(state, 96, 28, color=False)
+    assert "Clone as new" in modal_frame
+
+    cmd = handle_key(state, "y")
+    assert cmd == "execute_apply"
+    assert perform_tui_command(state, "execute_apply") is True
+    assert state.last_result is not None
+    assert state.last_result.succeeded is True
+    assert state.last_result.applied_count == 1
+    cloned_cid = state.last_result.outcomes[0].action.target_session_id
+    assert state.last_result.outcomes[0].action.is_clone is True
+    assert cloned_cid not in {cli_1, desk_mirror}
+    assert (paths.cli_dir / "conversations" / f"{cloned_cid}.db").is_file()

@@ -127,16 +127,68 @@ def load_tui_state(
     )
 
 
-def build_execution_plan(state: TuiState, *, force: bool = False) -> SyncPlan:
+def build_execution_plan(
+    state: TuiState,
+    *,
+    force: bool = False,
+    as_new: bool = False,
+) -> SyncPlan:
     """Build a fresh SyncPlan strictly filtered to the user's exact targeted actions.
 
     Actions already classified as ActionKind.SKIP in the current plan are never
     promoted into writable actions (even when force=True), keeping execution
-    strictly consistent with TuiState.effective_writable_actions().
+    strictly consistent with TuiState.effective_writable_actions(). When as_new=True,
+    every non-legacy targeted action is planned as a standalone clone with fresh UUIDs.
     """
     targets = state.target_actions()
     if not targets:
         return filter_plan_for_keys(state.plan, set())
+
+    if as_new:
+        clone_targets = [a for a in targets if a.id_map]
+        if not clone_targets:
+            return filter_plan_for_keys(state.plan, set())
+        grouped: dict[Direction, list[SyncAction]] = {}
+        for target in clone_targets:
+            grouped.setdefault(target.direction, []).append(target)
+
+        clone_by_key: dict[tuple[str, str], SyncAction] = {}
+        latest_daemon = state.plan.daemon_status
+        for single_dir, dir_targets in grouped.items():
+            fresh_clone_plan = build_sync_plan(
+                state.paths,
+                single_dir,
+                session_ids={a.source_session_id for a in dir_targets},
+                project_override=state.project_override,
+                as_new=True,
+            )
+            latest_daemon = fresh_clone_plan.daemon_status
+            for act in fresh_clone_plan.actions:
+                clone_by_key[action_key(act)] = act
+
+        ordered_clones = [
+            clone_by_key[action_key(t)] for t in clone_targets if action_key(t) in clone_by_key
+        ]
+        clone_warnings: list[str] = []
+        if latest_daemon.desktop_running and any(
+            a.needs_write and a.target_store is StoreKind.DESKTOP for a in ordered_clones
+        ):
+            clone_warnings.append(
+                "Desktop daemon is running; direct writes will be blocked unless --live-rpc is used"
+            )
+        if latest_daemon.cli_running and any(
+            a.needs_write and a.target_store is StoreKind.CLI for a in ordered_clones
+        ):
+            clone_warnings.append(
+                "CLI daemon is running; direct writes will be blocked unless --allow-live is used"
+            )
+        return SyncPlan(
+            direction=state.direction,
+            paths=state.paths,
+            daemon_status=latest_daemon,
+            actions=tuple(ordered_clones),
+            warnings=tuple(clone_warnings),
+        )
 
     skip_by_key = {action_key(a): a for a in targets if a.kind is ActionKind.SKIP}
     eligible_targets = [a for a in targets if a.kind is not ActionKind.SKIP]
@@ -254,7 +306,11 @@ def perform_tui_command(
             if on_render is not None:
                 on_render(state)
 
-            exec_plan = build_execution_plan(state, force=state.opt_force)
+            exec_plan = build_execution_plan(
+                state,
+                force=state.opt_force,
+                as_new=state.opt_as_new,
+            )
 
             def _on_progress(prog: SyncProgress) -> None:
                 state.apply_progress = prog
