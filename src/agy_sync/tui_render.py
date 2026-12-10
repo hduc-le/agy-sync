@@ -355,22 +355,29 @@ def _render_header(state: TuiState, width: int, s: _Style) -> str:
 
 def _render_control_strip(state: TuiState, width: int, s: _Style) -> str:
     wide = width >= 106
-    tab_defs = (
-        (Direction.BIDIRECTIONAL, "[1] Both"),
-        (Direction.CLI_TO_DESKTOP, "[2] CLI→Desktop" if wide else "[2] CLI→Desk"),
-        (Direction.DESKTOP_TO_CLI, "[3] Desktop→CLI" if wide else "[3] Desk→CLI"),
-    )
-
     parts: list[str] = [""]
-    for direction, label in tab_defs:
-        active = state.direction is direction
-        if active:
-            if s.enabled:
-                parts.append(s.reverse_bold(f" {label} "))
-            else:
-                parts.append(f"*{label}*")
+    if state.is_remote_mode:
+        route = state.remote_route_label()
+        if s.enabled:
+            parts.append(s.reverse_bold(f" [t] REMOTE: {route} "))
         else:
-            parts.append(s.dim(f" {label} "))
+            parts.append(f"*[t] REMOTE: {route}*")
+    else:
+        tab_defs = (
+            (Direction.BIDIRECTIONAL, "[1] Both"),
+            (Direction.CLI_TO_DESKTOP, "[2] CLI→Desktop" if wide else "[2] CLI→Desk"),
+            (Direction.DESKTOP_TO_CLI, "[3] Desktop→CLI" if wide else "[3] Desk→CLI"),
+        )
+        for direction, label in tab_defs:
+            active = state.direction is direction
+            if active:
+                if s.enabled:
+                    parts.append(s.reverse_bold(f" {label} "))
+                else:
+                    parts.append(f"*{label}*")
+            else:
+                parts.append(s.dim(f" {label} "))
+        parts.append(s.dim(" [t] Remote "))
 
     filter_label = f"[f] {state.filter_kind.label}"
     if state.filter_kind is not FilterKind.ALL:
@@ -691,6 +698,14 @@ def _render_footer(state: TuiState, width: int, s: _Style) -> str:
         items = [("Type", "Filter"), ("↑↓", "Move"), ("Enter", "Keep"), ("Esc", "Clear")]
     elif state.mode is TuiMode.PROJECT_PICKER:
         items = [("↑↓/jk", "Move"), ("Enter", "Select project"), ("Esc", "Cancel")]
+    elif state.mode is TuiMode.REMOTE_PICKER:
+        items = [
+            ("↑↓/jk", "Row"),
+            ("←→/Space", "Cycle"),
+            ("Enter", "Connect"),
+            ("L", "Local mode"),
+            ("Esc", "Cancel"),
+        ]
     elif state.mode is TuiMode.DRY_RUN_PREVIEW:
         items = [("↑↓/jk", "Scroll"), ("x", "Apply"), ("Enter/Esc", "Close")]
     elif state.mode is TuiMode.CONFIRM_APPLY:
@@ -699,10 +714,16 @@ def _render_footer(state: TuiState, width: int, s: _Style) -> str:
             ("w", "Allow Live"),
             ("F", "Force"),
             ("c", "Clone new"),
-            ("b", "Backup"),
-            ("y", "Confirm"),
-            ("Esc", "Cancel"),
         ]
+        if state.is_remote_mode:
+            items.append(("s", "Subagents"))
+        items.extend(
+            [
+                ("b", "Backup"),
+                ("y", "Confirm"),
+                ("Esc", "Cancel"),
+            ]
+        )
     elif state.mode is TuiMode.APPLYING:
         items = [("Syncing", "Please wait — writing safely via WAL-safe backup")]
     elif state.mode is TuiMode.RESULT_SUMMARY:
@@ -718,6 +739,7 @@ def _render_footer(state: TuiState, width: int, s: _Style) -> str:
             ("f", "Filter"),
             ("/", "Search"),
             ("p", "Project"),
+            ("t", "Remote"),
             ("d", "Dry-run"),
             ("x", "Apply"),
             ("r", "Refresh"),
@@ -733,9 +755,9 @@ def _render_footer(state: TuiState, width: int, s: _Style) -> str:
             ("f", "Flt"),
             ("/", "Find"),
             ("p", "Prj"),
+            ("t", "Rem"),
             ("d", "Dry"),
             ("x", "Sync"),
-            ("r", "Ref"),
             ("?", "Hlp"),
             ("q", "Quit"),
         ]
@@ -992,6 +1014,19 @@ def _render_confirm_apply_modal(state: TuiState, width: int, height: int, s: _St
             "create standalone copy with fresh UUIDs",
             s,
         ),
+        *(
+            [
+                _toggle_row(
+                    "s",
+                    state.opt_include_subagents,
+                    "Include subagents",
+                    "off = root only (faster over SSH)",
+                    s,
+                )
+            ]
+            if state.is_remote_mode
+            else []
+        ),
         _toggle_row(
             "b",
             state.opt_backup,
@@ -1243,6 +1278,59 @@ def _render_applying_modal(state: TuiState, width: int, height: int, s: _Style) 
     return lines
 
 
+def _render_remote_picker_modal(state: TuiState, width: int, height: int, s: _Style) -> list[str]:
+    modal_w = max(44, min(width - 4, 76))
+    inner_w = modal_w - 2
+    hosts = state.picker_host_options()
+    src_host = hosts[state.picker_src_host_idx % len(hosts)]
+    dst_host = hosts[state.picker_dst_host_idx % len(hosts)]
+    route_str = (
+        f"{src_host}:{state.picker_src_store.value} → "
+        f"{dst_host}:{state.picker_dst_store.value}"
+    )
+
+    rows_data = [
+        ("From Host", f"< {src_host} >", f"{len(hosts)} host(s) from ~/.ssh/config"),
+        ("From Store", f"< {state.picker_src_store.value} >", "cli or desktop"),
+        ("To Host", f"< {dst_host} >", "local or SSH host"),
+        ("To Store", f"< {state.picker_dst_store.value} >", "cli or desktop"),
+    ]
+
+    body_lines: list[str] = [
+        f" {s.dim('Select source & target endpoints (uses --manifest-only for fast load):')}",
+        "",
+    ]
+    for idx, (label, value, hint) in enumerate(rows_data):
+        focused = idx == state.picker_focus_row
+        marker = s.bold_cyan("▸") if focused else " "
+        val_txt = s.reverse_bold(f" {value} ") if focused and s.enabled else s.bold_cyan(value)
+        if focused:
+            row_txt = f" {marker} {s.bold(pad_display(label, 12))} {val_txt}  {s.dim(hint)}"
+        else:
+            row_txt = f" {marker} {pad_display(label, 12)} {val_txt}  {s.dim(hint)}"
+        body_lines.append(row_txt)
+
+    body_lines.extend(
+        [
+            "",
+            f" {s.dim('─' * max(10, inner_w - 2))}",
+            f" {s.dim('Route:')} {s.bold_green(route_str)}",
+            "",
+            (
+                f" {s.bold_green('[Enter] Connect & Load')}   "
+                f"{s.bold_yellow('[L] Local Mode')}   "
+                f"{s.bold_red('[Esc] Cancel')}"
+            ),
+        ]
+    )
+
+    lines: list[str] = [_box_top("Remote SSH Transfer Endpoints", modal_w, s, accent=True)]
+    for row in body_lines[: max(6, height - 6)]:
+        lines.append(_box_row(row, modal_w, s, accent=True))
+    lines.append(_box_bottom(modal_w, s, accent=True))
+    return lines
+
+
 def _render_help_modal(state: TuiState, width: int, height: int, s: _Style) -> list[str]:
     modal_w = max(44, min(width - 4, 72))
     max_modal_h = max(10, height - 4)
@@ -1261,6 +1349,7 @@ def _render_help_modal(state: TuiState, width: int, height: int, s: _Style) -> l
         ("f  or  Tab", "Cycle filter: All / Actionable / Back-sync / Synced"),
         ("/", "Live search by title, UUID, project, or workspace"),
         ("p", "Open Desktop Project Picker override"),
+        ("t", "Open Remote SSH Transfer endpoint picker"),
         ("", ""),
         ("Planning & Sync", ""),
         ("d  or  Enter", "Open Dry-Run Preview (guaranteed zero writes)"),
@@ -1353,6 +1442,9 @@ def render_screen(
 
     if state.mode is TuiMode.PROJECT_PICKER:
         modal = _render_project_picker_modal(state, width, height, s)
+        lines = _overlay_modal(lines, modal, width, height, s)
+    elif state.mode is TuiMode.REMOTE_PICKER:
+        modal = _render_remote_picker_modal(state, width, height, s)
         lines = _overlay_modal(lines, modal, width, height, s)
     elif state.mode is TuiMode.DRY_RUN_PREVIEW:
         modal = _render_dry_run_modal(state, width, height, s)

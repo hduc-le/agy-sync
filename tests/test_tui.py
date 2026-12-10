@@ -29,6 +29,7 @@ from agy_sync.models import (
     SyncResult,
 )
 from agy_sync.sync_engine import build_sync_plan, execute_sync_plan
+from agy_sync.transfer import TransferEndpoint, discover_ssh_hosts
 from agy_sync.tui import (
     _ALT_SCREEN_ENTER,
     _ALT_SCREEN_EXIT,
@@ -84,12 +85,16 @@ def _seed_session(
     workspace_uri: str = "file:///demo/alpha",
     project_id: str = "default-cli-project",
     last_modified_time: str = "2026-12-03 17:00:00.000000+00:00",
+    parent_cid: str = "",
 ) -> None:
     store_dir = paths.dir_for(store)
+    depth = 1 if parent_cid else 0
     meta = make_trajectory_metadata_blob(
-        root_cid=cid,
+        root_cid=parent_cid or cid,
         project_id=project_id,
+        parent_cid=parent_cid,
         workspace_uris=(workspace_uri,),
+        nesting_depth=depth,
     )
     create_conv_db(
         store_dir,
@@ -108,6 +113,8 @@ def _seed_session(
         workspace_uris=[workspace_uri],
         step_count=step_count,
         last_modified_time=last_modified_time,
+        parent_conversation_id=parent_cid,
+        nesting_depth=depth,
         raw_summary=make_raw_summary_blob(
             title=title,
             step_count=step_count,
@@ -1108,3 +1115,182 @@ def test_tui_confirm_apply_clone_as_new_toggle(isolated_paths: StorePaths) -> No
     assert state.last_result.outcomes[0].action.is_clone is True
     assert cloned_cid not in {cli_1, desk_mirror}
     assert (paths.cli_dir / "conversations" / f"{cloned_cid}.db").is_file()
+
+
+def test_discover_ssh_hosts_parses_config_cleanly(tmp_path: Path) -> None:
+    missing = tmp_path / "nonexistent_config"
+    assert discover_ssh_hosts(missing) == []
+
+    cfg = tmp_path / "ssh_config"
+    cfg.write_text(
+        "\n".join(
+            [
+                "# comment line",
+                "Host *",
+                "    ServerAliveInterval 60",
+                "",
+                "Host login h1 h2",
+                "    User alice",
+                "Host h1 *.internal !excluded local gpu?node",
+                "    Hostname 10.0.0.1",
+                "Host work-box # inline comment",
+                "    Hostname 10.0.0.2",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    assert discover_ssh_hosts(cfg) == ["login", "h1", "h2", "work-box"]
+
+
+def test_remote_picker_key_navigation_and_render(isolated_paths: StorePaths) -> None:
+    state = load_tui_state(isolated_paths, direction=Direction.BIDIRECTIONAL)
+    state.ssh_hosts = ("login", "h2")
+
+    assert handle_key(state, "t") is None
+    assert state.mode is TuiMode.REMOTE_PICKER
+    assert state.picker_host_options() == ["local", "login", "h2"]
+
+    frame = render_screen(state, 96, 26, color=False)
+    assert "Remote SSH Transfer Endpoints" in frame
+    assert "From Host" in frame
+
+    # Default From Host is first SSH host ("login"); RIGHT cycles to "h2"
+    assert state.picker_host_options()[state.picker_src_host_idx] == "login"
+    assert handle_key(state, "RIGHT") is None
+    assert state.picker_host_options()[state.picker_src_host_idx] == "h2"
+
+    # Move to From Store and toggle cli <-> desktop
+    assert handle_key(state, "DOWN") is None
+    assert state.picker_focus_row == 1
+    initial_src_store = state.picker_src_store
+    assert handle_key(state, "SPACE") is None
+    assert state.picker_src_store is not initial_src_store
+
+    # Move to To Host -> stay "local"; confirm with ENTER
+    assert handle_key(state, "TAB") is None
+    assert state.picker_focus_row == 2
+    assert handle_key(state, "ENTER") == "connect_remote"
+    assert state.mode is TuiMode.BROWSE
+    assert state.is_remote_mode is True
+    assert state.remote_source == TransferEndpoint(host="h2", store=state.picker_src_store)
+    assert state.remote_target == TransferEndpoint(host="local", store=state.picker_dst_store)
+
+    # Direction hotkeys 1/2/3 in remote mode show a helpful banner instead of replanning
+    assert handle_key(state, "1") is None
+    assert "remote transfer mode" in state.status_banner
+
+    # Re-open picker and press L to return to Local Mode
+    assert handle_key(state, "t") is None
+    assert state.mode is TuiMode.REMOTE_PICKER
+    assert handle_key(state, "L") == "replan"
+    assert state.is_remote_mode is False
+    assert state.remote_source is None
+    assert state.remote_target is None
+
+
+def test_tui_remote_transfer_e2e_local_to_local_and_subagents_toggle(
+    isolated_paths: StorePaths,
+) -> None:
+    paths = isolated_paths
+    root_cid = "e1000000-0000-4000-8000-000000000001"
+    sub_cid = "e1000000-0000-4000-8000-000000000002"
+    _seed_session(paths, store=StoreKind.CLI, cid=root_cid, title="Remote TUI Root", step_count=4)
+    _seed_session(
+        paths,
+        store=StoreKind.CLI,
+        cid=sub_cid,
+        title="Remote TUI Subagent",
+        step_count=2,
+        parent_cid=root_cid,
+    )
+
+    state = load_tui_state(paths, direction=Direction.BIDIRECTIONAL)
+    state.remote_source = TransferEndpoint(host="local", store=StoreKind.CLI)
+    state.remote_target = TransferEndpoint(host="local", store=StoreKind.DESKTOP)
+
+    app_before = snapshot_tree(paths.app_dir)
+    assert perform_tui_command(state, "connect_remote") is True
+    assert state.is_remote_mode is True
+    assert len(state.plan.actions) == 1
+    assert state.plan.actions[0].source_session_id == root_cid
+    assert len(state.plan.actions[0].source_tree.descendants) == 1
+    assert snapshot_tree(paths.app_dir) == app_before
+
+    # Dry-run in remote mode must perform zero writes
+    assert handle_key(state, "d") == "execute_dry_run"
+    assert perform_tui_command(state, "execute_dry_run") is True
+    assert state.mode is TuiMode.DRY_RUN_PREVIEW
+    assert snapshot_tree(paths.app_dir) == app_before
+    assert handle_key(state, "ESC") is None
+
+    # Open Confirm Apply modal, toggle [s] Include subagents OFF, and apply
+    assert handle_key(state, "x") is None
+    assert state.mode is TuiMode.CONFIRM_APPLY
+    assert state.opt_include_subagents is True
+    assert handle_key(state, "s") is None
+    assert state.opt_include_subagents is False
+    confirm_frame = render_screen(state, 96, 28, color=False)
+    assert "[s] [ ] Include subagents" in confirm_frame
+
+    rendered_applying: list[int] = []
+
+    def _on_render(st: TuiState) -> None:
+        if st.mode is TuiMode.APPLYING and st.apply_progress is not None:
+            rendered_applying.append(st.apply_progress.percent)
+            frame = render_screen(st, 90, 26, color=False)
+            assert len(frame.split("\n")) == 26
+
+    assert handle_key(state, "y") == "execute_apply"
+    assert perform_tui_command(state, "execute_apply", on_render=_on_render) is True
+    assert state.mode is TuiMode.RESULT_SUMMARY
+    assert state.last_result is not None
+    assert state.last_result.succeeded is True
+    assert state.last_result.applied_count == 1
+    assert rendered_applying and rendered_applying[-1] == 100
+
+    # Root synced, subagent excluded because opt_include_subagents was OFF
+    desktop_dbs = list((paths.app_dir / "conversations").glob("*.db"))
+    assert len(desktop_dbs) == 1
+
+
+def test_cli_tui_remote_from_to_validation_and_forwarding(
+    isolated_paths: StorePaths,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    base_args = [
+        "tui",
+        "--cli-dir",
+        str(isolated_paths.cli_dir),
+        "--app-dir",
+        str(isolated_paths.app_dir),
+        "--config-dir",
+        str(isolated_paths.config_dir),
+        "--state-file",
+        str(isolated_paths.resolved_state_file()),
+    ]
+    rc_bad = main([*base_args, "--from", "login:desktop"])
+    assert rc_bad == 2
+    assert "--from and --to" in capsys.readouterr().err
+
+    captured: dict[str, Any] = {}
+
+    def _fake_run_tui(
+        paths: StorePaths,
+        *,
+        direction: Direction = Direction.BIDIRECTIONAL,
+        project_override: str | None = None,
+        remote_source: TransferEndpoint | None = None,
+        remote_target: TransferEndpoint | None = None,
+    ) -> int:
+        captured["remote_source"] = remote_source
+        captured["remote_target"] = remote_target
+        return 0
+
+    import agy_sync.tui as tui_mod
+
+    monkeypatch.setattr(tui_mod, "run_tui", _fake_run_tui)
+    rc_ok = main([*base_args, "--from", "login:desktop", "--to", "local:desktop"])
+    assert rc_ok == 0
+    assert captured["remote_source"] == TransferEndpoint(host="login", store=StoreKind.DESKTOP)
+    assert captured["remote_target"] == TransferEndpoint(host="local", store=StoreKind.DESKTOP)

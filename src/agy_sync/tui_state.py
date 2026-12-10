@@ -19,6 +19,7 @@ from agy_sync.models import (
     SyncProgress,
     SyncResult,
 )
+from agy_sync.transfer import TransferEndpoint
 
 ActionKey = tuple[str, str]
 
@@ -196,6 +197,7 @@ class TuiMode(str, Enum):
     BROWSE = "browse"
     SEARCH = "search"
     PROJECT_PICKER = "project_picker"
+    REMOTE_PICKER = "remote_picker"
     CONFIRM_APPLY = "confirm_apply"
     APPLYING = "applying"
     DRY_RUN_PREVIEW = "dry_run_preview"
@@ -356,7 +358,16 @@ class TuiState:
     opt_allow_live: bool = False
     opt_force: bool = False
     opt_as_new: bool = False
+    opt_include_subagents: bool = True
     opt_backup: bool = True
+    remote_source: TransferEndpoint | None = None
+    remote_target: TransferEndpoint | None = None
+    ssh_hosts: tuple[str, ...] = ()
+    picker_src_host_idx: int = 0
+    picker_src_store: StoreKind = StoreKind.CLI
+    picker_dst_host_idx: int = 0
+    picker_dst_store: StoreKind = StoreKind.DESKTOP
+    picker_focus_row: int = 0
     mode: TuiMode = TuiMode.BROWSE
     modal_cursor: int = 0
     modal_scroll: int = 0
@@ -375,6 +386,29 @@ class TuiState:
             ]
             if desktop_writable:
                 self.opt_live_rpc = True
+
+    @property
+    def is_remote_mode(self) -> bool:
+        return self.remote_source is not None and self.remote_target is not None
+
+    def picker_host_options(self) -> list[str]:
+        """Return ordered selectable hosts for the Remote Picker ('local' + SSH config hosts)."""
+        hosts = ["local"]
+        seen = {"local"}
+        for h in self.ssh_hosts:
+            if h not in seen:
+                seen.add(h)
+                hosts.append(h)
+        for ep in (self.remote_source, self.remote_target):
+            if ep is not None and ep.host not in seen:
+                seen.add(ep.host)
+                hosts.append(ep.host)
+        return hosts
+
+    def remote_route_label(self) -> str:
+        if self.remote_source is None or self.remote_target is None:
+            return ""
+        return f"{self.remote_source.label} → {self.remote_target.label}"
 
     def visible_actions(self) -> list[SyncAction]:
         """Return plan actions filtered by filter_kind and search_query."""
@@ -525,6 +559,8 @@ def handle_key(state: TuiState, key: str) -> str | None:
         return _handle_search(state, k)
     if state.mode is TuiMode.PROJECT_PICKER:
         return _handle_project_picker(state, k)
+    if state.mode is TuiMode.REMOTE_PICKER:
+        return _handle_remote_picker(state, k)
     if state.mode is TuiMode.DRY_RUN_PREVIEW:
         return _handle_dry_run_preview(state, k)
     if state.mode is TuiMode.CONFIRM_APPLY:
@@ -639,6 +675,9 @@ def _handle_browse(state: TuiState, k: str) -> str | None:
         return None
 
     if k == "1":
+        if state.is_remote_mode:
+            state.status_banner = "In remote transfer mode — press [t] to switch endpoints or local"
+            return None
         if state.direction is not Direction.BIDIRECTIONAL:
             state.direction = Direction.BIDIRECTIONAL
             state.cursor = 0
@@ -647,6 +686,9 @@ def _handle_browse(state: TuiState, k: str) -> str | None:
             return "replan"
         return None
     if k == "2":
+        if state.is_remote_mode:
+            state.status_banner = "In remote transfer mode — press [t] to switch endpoints or local"
+            return None
         if state.direction is not Direction.CLI_TO_DESKTOP:
             state.direction = Direction.CLI_TO_DESKTOP
             state.cursor = 0
@@ -655,12 +697,19 @@ def _handle_browse(state: TuiState, k: str) -> str | None:
             return "replan"
         return None
     if k == "3":
+        if state.is_remote_mode:
+            state.status_banner = "In remote transfer mode — press [t] to switch endpoints or local"
+            return None
         if state.direction is not Direction.DESKTOP_TO_CLI:
             state.direction = Direction.DESKTOP_TO_CLI
             state.cursor = 0
             state.scroll_offset = 0
             state.status_banner = "Direction: Desktop -> CLI"
             return "replan"
+        return None
+
+    if k == "t":
+        _open_remote_picker(state)
         return None
 
     if k in ("f", "TAB"):
@@ -786,6 +835,74 @@ def _handle_project_picker(state: TuiState, k: str) -> str | None:
     return None
 
 
+def _open_remote_picker(state: TuiState) -> None:
+    hosts = state.picker_host_options()
+    if state.remote_source is not None:
+        state.picker_src_host_idx = (
+            hosts.index(state.remote_source.host) if state.remote_source.host in hosts else 0
+        )
+        state.picker_src_store = state.remote_source.store
+    else:
+        state.picker_src_host_idx = 1 if len(hosts) > 1 else 0
+        state.picker_src_store = StoreKind.DESKTOP
+    if state.remote_target is not None:
+        state.picker_dst_host_idx = (
+            hosts.index(state.remote_target.host) if state.remote_target.host in hosts else 0
+        )
+        state.picker_dst_store = state.remote_target.store
+    else:
+        state.picker_dst_host_idx = 0
+        state.picker_dst_store = StoreKind.DESKTOP
+    state.picker_focus_row = 0
+    state.mode = TuiMode.REMOTE_PICKER
+    state.status_banner = ""
+
+
+def _handle_remote_picker(state: TuiState, k: str) -> str | None:
+    hosts = state.picker_host_options()
+    if k in ("ESC", "q", "t"):
+        state.mode = TuiMode.BROWSE
+        return None
+    if k == "L":
+        state.remote_source = None
+        state.remote_target = None
+        state.selected_keys.clear()
+        state.cursor = 0
+        state.scroll_offset = 0
+        state.mode = TuiMode.BROWSE
+        state.status_banner = "Switched back to local sync mode"
+        return "replan"
+    if k in ("UP", "k"):
+        state.picker_focus_row = (state.picker_focus_row - 1) % 4
+        return None
+    if k in ("DOWN", "j", "TAB"):
+        state.picker_focus_row = (state.picker_focus_row + 1) % 4
+        return None
+    if k in ("LEFT", "h", "RIGHT", "l", "SPACE"):
+        step = -1 if k in ("LEFT", "h") else 1
+        if state.picker_focus_row == 0:
+            state.picker_src_host_idx = (state.picker_src_host_idx + step) % len(hosts)
+        elif state.picker_focus_row == 1:
+            state.picker_src_store = state.picker_src_store.other
+        elif state.picker_focus_row == 2:
+            state.picker_dst_host_idx = (state.picker_dst_host_idx + step) % len(hosts)
+        elif state.picker_focus_row == 3:
+            state.picker_dst_store = state.picker_dst_store.other
+        return None
+    if k == "ENTER":
+        src_host = hosts[state.picker_src_host_idx % len(hosts)]
+        dst_host = hosts[state.picker_dst_host_idx % len(hosts)]
+        state.remote_source = TransferEndpoint(host=src_host, store=state.picker_src_store)
+        state.remote_target = TransferEndpoint(host=dst_host, store=state.picker_dst_store)
+        state.selected_keys.clear()
+        state.cursor = 0
+        state.scroll_offset = 0
+        state.mode = TuiMode.BROWSE
+        state.status_banner = f"Remote route: {state.remote_route_label()}"
+        return "connect_remote"
+    return None
+
+
 def _handle_dry_run_preview(state: TuiState, k: str) -> str | None:
     if k in ("ESC", "ENTER", "q", "d"):
         state.mode = TuiMode.BROWSE
@@ -826,6 +943,9 @@ def _handle_confirm_apply(state: TuiState, k: str) -> str | None:
         return None
     if k == "c":
         state.opt_as_new = not state.opt_as_new
+        return None
+    if k == "s" and state.is_remote_mode:
+        state.opt_include_subagents = not state.opt_include_subagents
         return None
     if k == "b":
         state.opt_backup = not state.opt_backup

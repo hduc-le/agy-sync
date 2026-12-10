@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import signal
@@ -11,17 +12,29 @@ from collections.abc import Callable
 from contextlib import suppress
 from typing import Any
 
+from agy_sync.bundle import ImportPlan
 from agy_sync.discovery import discover_projects
 from agy_sync.models import (
     ActionKind,
+    ActionOutcome,
+    DaemonInfo,
+    DaemonStatus,
     Direction,
+    SessionSummary,
+    SessionTree,
     StoreKind,
     StorePaths,
     SyncAction,
     SyncPlan,
     SyncProgress,
+    SyncResult,
 )
 from agy_sync.sync_engine import build_sync_plan, execute_sync_plan
+from agy_sync.transfer import (
+    TransferEndpoint,
+    discover_ssh_hosts,
+    transfer_sessions,
+)
 from agy_sync.tui_render import render_screen
 from agy_sync.tui_state import (
     TuiMode,
@@ -105,14 +118,215 @@ def decode_escape_sequence(seq: bytes) -> str:
     return ""
 
 
+def _import_plan_to_sync_plan(
+    import_plan: ImportPlan,
+    paths: StorePaths,
+    direction: Direction,
+) -> SyncPlan:
+    actions = tuple(
+        SyncAction(
+            kind=a.kind,
+            direction=direction,
+            source_store=a.source_store,
+            target_store=a.target_store,
+            source_session_id=a.source_session_id,
+            target_session_id=a.target_session_id,
+            title=a.title,
+            reason=a.reason,
+            source_tree=a.source_tree,
+            id_map=a.id_map,
+            target_project_id=a.target_project_id,
+            target_project_name=a.target_project_name,
+            target_folder_uri=a.target_folder_uri,
+            warnings=a.warnings,
+            is_back_sync=False,
+            is_clone=a.is_clone,
+        )
+        for a in import_plan.actions
+    )
+    return SyncPlan(
+        direction=direction,
+        paths=paths,
+        daemon_status=import_plan.daemon_status,
+        actions=actions,
+        warnings=import_plan.warnings,
+    )
+
+
+def _json_plan_to_sync_plan(
+    payload: dict[str, Any],
+    *,
+    paths: StorePaths,
+    source: TransferEndpoint,
+    target: TransferEndpoint,
+    direction: Direction,
+) -> SyncPlan:
+    raw_plan = payload.get("plan")
+    plan_obj: dict[str, Any] = raw_plan if isinstance(raw_plan, dict) else payload
+    raw_daemons = plan_obj.get("daemons")
+    daemons_obj: dict[str, Any] = raw_daemons if isinstance(raw_daemons, dict) else {}
+    cli_running = bool(daemons_obj.get("cli_running", False))
+    desk_running = bool(daemons_obj.get("desktop_running", False))
+    dummy_hub = paths.app_dir / "daemon" / "remote.json"
+    daemon_status = DaemonStatus(
+        cli_daemons=(
+            (DaemonInfo(store=StoreKind.CLI, hub_file=dummy_hub, pid=1, alive=True),)
+            if cli_running
+            else ()
+        ),
+        desktop_daemons=(
+            (DaemonInfo(store=StoreKind.DESKTOP, hub_file=dummy_hub, pid=1, alive=True),)
+            if desk_running
+            else ()
+        ),
+    )
+
+    actions: list[SyncAction] = []
+    for raw_act in plan_obj.get("actions") or ():
+        if not isinstance(raw_act, dict):
+            continue
+        src_cid = str(raw_act.get("source_session_id") or "")
+        dst_cid = str(raw_act.get("target_session_id") or "")
+        title = str(raw_act.get("title") or src_cid)
+        step_count = int(raw_act.get("step_count") or 0)
+        desc_count = int(raw_act.get("descendant_count") or 0)
+        root_summary = SessionSummary(
+            session_id=src_cid,
+            store=source.store,
+            title=title,
+            project_id=str(raw_act.get("target_project_id") or ""),
+            workspace_uris=(),
+            source=source.store.trajectory_source_int,
+            step_count=step_count,
+            last_modified_ms=0,
+            created_ms=0,
+            app_data_dir=source.store.app_data_dir,
+        )
+        desc_placeholders = tuple(
+            SessionSummary(
+                session_id=f"{src_cid}:sub:{i}",
+                store=source.store,
+                title="",
+                project_id="",
+                workspace_uris=(),
+                source=source.store.trajectory_source_int,
+                step_count=0,
+                last_modified_ms=0,
+                created_ms=0,
+                app_data_dir=source.store.app_data_dir,
+                is_subagent=True,
+            )
+            for i in range(desc_count)
+        )
+        tree = SessionTree(root=root_summary, descendants=desc_placeholders)
+        kind_raw = str(raw_act.get("kind") or "create")
+        try:
+            kind = ActionKind(kind_raw)
+        except ValueError:
+            kind = ActionKind.CREATE
+        actions.append(
+            SyncAction(
+                kind=kind,
+                direction=direction,
+                source_store=source.store,
+                target_store=target.store,
+                source_session_id=src_cid,
+                target_session_id=dst_cid,
+                title=title,
+                reason=str(raw_act.get("reason") or ""),
+                source_tree=tree,
+                id_map={src_cid: dst_cid} if src_cid and dst_cid else {},
+                target_project_id=str(raw_act.get("target_project_id") or ""),
+                target_project_name=str(raw_act.get("target_project_name") or ""),
+                warnings=tuple(str(w) for w in (raw_act.get("warnings") or ())),
+                is_back_sync=False,
+                is_clone=bool(raw_act.get("is_clone", False)),
+            )
+        )
+
+    warnings = tuple(str(w) for w in (plan_obj.get("warnings") or ()))
+    return SyncPlan(
+        direction=direction,
+        paths=paths,
+        daemon_status=daemon_status,
+        actions=tuple(actions),
+        warnings=warnings,
+    )
+
+
+def load_remote_tui_plan(
+    paths: StorePaths,
+    source: TransferEndpoint,
+    target: TransferEndpoint,
+    *,
+    project_override: str | None = None,
+    force: bool = False,
+    include_subagents: bool = True,
+) -> SyncPlan:
+    """Load a dry-run remote transfer plan via fast --manifest-only streaming."""
+    direction = (
+        Direction.CLI_TO_DESKTOP if target.store is StoreKind.DESKTOP else Direction.DESKTOP_TO_CLI
+    )
+    res = transfer_sessions(
+        source,
+        target,
+        paths=paths,
+        export_all=True,
+        project_override=project_override,
+        force=force,
+        dry_run=True,
+        as_json=True,
+        include_subagents=include_subagents,
+    )
+    if res.error:
+        raise RuntimeError(res.error)
+    if res.import_result is not None:
+        return _import_plan_to_sync_plan(res.import_result.plan, paths, direction)
+    if res.stdout.strip():
+        payload = json.loads(res.stdout)
+        if isinstance(payload, dict):
+            return _json_plan_to_sync_plan(
+                payload,
+                paths=paths,
+                source=source,
+                target=target,
+                direction=direction,
+            )
+    raise RuntimeError(
+        res.stderr.strip()
+        or f"Remote dry-run returned no plan from {source.label} -> {target.label}"
+    )
+
+
 def load_tui_state(
     paths: StorePaths,
     *,
     direction: Direction = Direction.BIDIRECTIONAL,
     project_override: str | None = None,
+    remote_source: TransferEndpoint | None = None,
+    remote_target: TransferEndpoint | None = None,
 ) -> TuiState:
-    """Load initial read-only TUI state from local stores with zero filesystem writes."""
+    """Load initial read-only TUI state from local or remote stores with zero writes."""
     projects = tuple(discover_projects(paths.config_dir))
+    ssh_hosts = tuple(discover_ssh_hosts())
+    if remote_source is not None and remote_target is not None:
+        plan = load_remote_tui_plan(
+            paths,
+            remote_source,
+            remote_target,
+            project_override=project_override,
+        )
+        return TuiState(
+            paths=paths,
+            projects=projects,
+            plan=plan,
+            direction=plan.direction,
+            project_override=project_override,
+            remote_source=remote_source,
+            remote_target=remote_target,
+            ssh_hosts=ssh_hosts,
+            status_banner=f"Connected: {remote_source.label} → {remote_target.label}",
+        )
     plan = build_sync_plan(
         paths,
         direction,
@@ -124,6 +338,7 @@ def load_tui_state(
         plan=plan,
         direction=direction,
         project_override=project_override,
+        ssh_hosts=ssh_hosts,
     )
 
 
@@ -255,41 +470,71 @@ def perform_tui_command(
     if command == "quit":
         return False
 
-    if command == "refresh":
+    if command in ("refresh", "replan", "connect_remote"):
         try:
-            projects = discover_projects(state.paths.config_dir)
-            new_plan = build_sync_plan(
-                state.paths,
-                state.direction,
-                project_override=state.project_override,
-            )
-            state.apply_new_plan(new_plan, projects=projects)
+            if state.is_remote_mode:
+                assert state.remote_source is not None and state.remote_target is not None
+                state.mode = TuiMode.APPLYING
+                state.progress_tick = 0
+                state.apply_progress = SyncProgress(
+                    completed_actions=0,
+                    total_actions=1,
+                    completed_nodes=0,
+                    total_nodes=1,
+                    stage=(
+                        f"Loading manifest from {state.remote_route_label()} "
+                        "(read-only --manifest-only)..."
+                    ),
+                )
+                if on_render is not None:
+                    on_render(state)
+                new_plan = load_remote_tui_plan(
+                    state.paths,
+                    state.remote_source,
+                    state.remote_target,
+                    project_override=state.project_override,
+                    include_subagents=state.opt_include_subagents,
+                )
+                state.apply_progress = None
+                state.mode = TuiMode.BROWSE
+                projects = discover_projects(state.paths.config_dir)
+                state.apply_new_plan(new_plan, projects=projects)
+                state.status_banner = (
+                    f"Loaded {len(new_plan.actions)} session(s) for {state.remote_route_label()}"
+                )
+            else:
+                projects = (
+                    discover_projects(state.paths.config_dir) if command == "refresh" else None
+                )
+                new_plan = build_sync_plan(
+                    state.paths,
+                    state.direction,
+                    project_override=state.project_override,
+                )
+                state.apply_new_plan(new_plan, projects=projects)
         except Exception as exc:
-            state.status_banner = f"Refresh error: {exc}"
-        return True
-
-    if command == "replan":
-        try:
-            new_plan = build_sync_plan(
-                state.paths,
-                state.direction,
-                project_override=state.project_override,
-            )
-            state.apply_new_plan(new_plan)
-        except Exception as exc:
-            state.status_banner = f"Plan error: {exc}"
+            state.apply_progress = None
+            state.mode = TuiMode.BROWSE
+            state.status_banner = f"Load error: {exc}"
         return True
 
     if command == "execute_dry_run":
         try:
-            exec_plan = build_execution_plan(state, force=False)
-            state.last_result = execute_sync_plan(exec_plan, dry_run=True)
+            if state.is_remote_mode:
+                targets = state.target_actions()
+                filtered = filter_plan_for_keys(state.plan, {action_key(a) for a in targets})
+                state.last_result = SyncResult(plan=filtered, dry_run=True, outcomes=())
+            else:
+                exec_plan = build_execution_plan(state, force=False)
+                state.last_result = execute_sync_plan(exec_plan, dry_run=True)
         except Exception as exc:
             state.status_banner = f"Dry-run error: {exc}"
             state.mode = TuiMode.BROWSE
         return True
 
     if command == "execute_apply":
+        if state.is_remote_mode:
+            return _execute_remote_apply(state, on_render=on_render)
         try:
             targets = state.effective_writable_actions()
             total_nodes = sum(len(a.source_tree.all_sessions()) for a in targets)
@@ -360,6 +605,134 @@ def perform_tui_command(
             state.mode = TuiMode.BROWSE
         return True
 
+    return True
+
+
+def _execute_remote_apply(
+    state: TuiState,
+    *,
+    on_render: Callable[[TuiState], None] | None = None,
+) -> bool:
+    assert state.remote_source is not None and state.remote_target is not None
+    targets = state.effective_writable_actions()
+    if not targets:
+        state.mode = TuiMode.RESULT_SUMMARY
+        state.last_result = SyncResult(plan=state.plan, dry_run=False, outcomes=())
+        return True
+
+    try:
+        state.mode = TuiMode.APPLYING
+        state.progress_tick = 0
+        total_nodes = sum(
+            len(a.source_tree.all_sessions()) if state.opt_include_subagents else 1
+            for a in targets
+        )
+        state.apply_progress = SyncProgress(
+            completed_actions=0,
+            total_actions=len(targets),
+            completed_nodes=0,
+            total_nodes=total_nodes,
+            current_action=targets[0],
+            stage=f"Streaming {len(targets)} session(s): {state.remote_route_label()}...",
+        )
+        if on_render is not None:
+            on_render(state)
+
+        transfer_res = transfer_sessions(
+            state.remote_source,
+            state.remote_target,
+            paths=state.paths,
+            session_ids=[a.source_session_id for a in targets],
+            project_override=state.project_override,
+            as_new=state.opt_as_new,
+            force=state.opt_force,
+            live_rpc=state.opt_live_rpc,
+            allow_live=state.opt_allow_live,
+            no_backup=not state.opt_backup,
+            dry_run=False,
+            as_json=True,
+            include_subagents=state.opt_include_subagents,
+        )
+
+        if transfer_res.error:
+            state.last_result = SyncResult(
+                plan=state.plan,
+                dry_run=False,
+                blocked_reason=transfer_res.error,
+            )
+        elif transfer_res.import_result is not None:
+            imp = transfer_res.import_result
+            sync_plan = _import_plan_to_sync_plan(imp.plan, state.paths, state.direction)
+            outcomes = tuple(
+                ActionOutcome(
+                    action=sync_plan.actions[i] if i < len(sync_plan.actions) else targets[0],
+                    applied=o.applied,
+                    success=o.success,
+                    error=o.error,
+                    bytes_written=o.bytes_written,
+                )
+                for i, o in enumerate(imp.outcomes)
+            )
+            state.last_result = SyncResult(
+                plan=sync_plan,
+                dry_run=False,
+                outcomes=outcomes,
+                blocked_reason=imp.blocked_reason,
+            )
+        else:
+            payload = json.loads(transfer_res.stdout) if transfer_res.stdout.strip() else {}
+            sync_plan = _json_plan_to_sync_plan(
+                payload,
+                paths=state.paths,
+                source=state.remote_source,
+                target=state.remote_target,
+                direction=state.direction,
+            )
+            action_by_src = {a.source_session_id: a for a in sync_plan.actions}
+            outcomes = tuple(
+                ActionOutcome(
+                    action=action_by_src.get(str(o.get("source_session_id") or ""), targets[0]),
+                    applied=bool(o.get("applied", False)),
+                    success=bool(o.get("success", False)),
+                    error=str(o["error"]) if o.get("error") else None,
+                    bytes_written=int(o.get("bytes_written") or 0),
+                )
+                for o in (payload.get("outcomes") or ())
+                if isinstance(o, dict)
+            )
+            state.last_result = SyncResult(
+                plan=sync_plan,
+                dry_run=False,
+                outcomes=outcomes,
+                blocked_reason=(
+                    str(payload["blocked_reason"]) if payload.get("blocked_reason") else None
+                ),
+            )
+
+        if on_render is not None and state.apply_progress is not None:
+            state.apply_progress = SyncProgress(
+                completed_actions=len(targets),
+                total_actions=len(targets),
+                completed_nodes=total_nodes,
+                total_nodes=total_nodes,
+                current_action=None,
+                stage="Transfer complete — refreshing...",
+                bytes_written=sum(o.bytes_written for o in state.last_result.outcomes),
+                succeeded_count=state.last_result.applied_count,
+                failed_count=state.last_result.failed_count,
+            )
+            state.progress_tick += 1
+            on_render(state)
+
+        state.apply_progress = None
+        state.mode = TuiMode.RESULT_SUMMARY
+        state.modal_scroll = 0
+        if state.last_result.succeeded and state.last_result.applied_count > 0:
+            state.selected_keys.clear()
+    except Exception as exc:
+        state.apply_progress = None
+        state.status_banner = f"Remote transfer error: {exc}"
+        state.mode = TuiMode.BROWSE
     return True
 
 
@@ -511,6 +884,8 @@ def run_tui(
     *,
     direction: Direction = Direction.BIDIRECTIONAL,
     project_override: str | None = None,
+    remote_source: TransferEndpoint | None = None,
+    remote_target: TransferEndpoint | None = None,
 ) -> int:
     """Launch the interactive full-screen TUI. Returns 2 if stdin/stdout is not a TTY."""
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
@@ -521,7 +896,13 @@ def run_tui(
         )
         return 2
 
-    state = load_tui_state(paths, direction=direction, project_override=project_override)
+    state = load_tui_state(
+        paths,
+        direction=direction,
+        project_override=project_override,
+        remote_source=remote_source,
+        remote_target=remote_target,
+    )
 
     if sys.platform == "win32":
         return _run_loop_windows(state)

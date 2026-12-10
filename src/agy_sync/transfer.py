@@ -11,6 +11,7 @@ import threading
 from collections.abc import Sequence
 from contextlib import suppress
 from dataclasses import dataclass
+from pathlib import Path
 from typing import IO
 
 from agy_sync.bundle import BundleError, ImportResult, export_sessions, import_bundle
@@ -57,6 +58,36 @@ class TransferResult:
     @property
     def succeeded(self) -> bool:
         return self.returncode == 0 and self.error is None
+
+
+def discover_ssh_hosts(ssh_config_path: Path | None = None) -> list[str]:
+    """Read concrete SSH host aliases from ~/.ssh/config (strictly read-only)."""
+    cfg = ssh_config_path if ssh_config_path is not None else (Path.home() / ".ssh" / "config")
+    if not cfg.is_file():
+        return []
+    hosts: list[str] = []
+    seen: set[str] = set()
+    try:
+        text = cfg.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return []
+
+    for raw_line in text.splitlines():
+        line = raw_line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        parts = line.split()
+        if len(parts) < 2 or parts[0].lower() != "host":
+            continue
+        for token in parts[1:]:
+            if any(ch in token for ch in ("*", "?", "!")):
+                continue
+            if token == "local" or token.startswith("-") or not _SAFE_HOST_RE.match(token):
+                continue
+            if token not in seen:
+                seen.add(token)
+                hosts.append(token)
+    return hosts
 
 
 def parse_endpoint(spec: str) -> TransferEndpoint:
