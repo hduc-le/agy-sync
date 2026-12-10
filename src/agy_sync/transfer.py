@@ -103,6 +103,7 @@ def build_remote_export_command(
     session_ids: Sequence[str] | None = None,
     export_all: bool = False,
     manifest_only: bool = False,
+    include_subagents: bool = True,
 ) -> str:
     """Build a safely shell-quoted remote 'agy-sync export ... -o -' command string."""
     argv: list[str] = [validate_remote_bin(remote_bin), "export", "--from", store.value]
@@ -111,6 +112,8 @@ def build_remote_export_command(
     elif session_ids:
         for sid in session_ids:
             argv.extend(["-s", sid])
+    if not include_subagents:
+        argv.append("--no-subagents")
     if manifest_only:
         argv.append("--manifest-only")
     argv.extend(["-o", "-"])
@@ -222,6 +225,7 @@ def transfer_sessions(
     remote_bin: str = "agy-sync",
     dry_run: bool = True,
     as_json: bool = False,
+    include_subagents: bool = True,
 ) -> TransferResult:
     """Stream conversations directly from source to target across local/SSH endpoints."""
     if export_all and session_ids:
@@ -247,6 +251,7 @@ def transfer_sessions(
             allow_live=allow_live,
             no_backup=no_backup,
             dry_run=dry_run,
+            include_subagents=include_subagents,
         )
 
     if source.is_local and not target.is_local:
@@ -266,6 +271,7 @@ def transfer_sessions(
             remote_bin=validated_bin,
             dry_run=dry_run,
             as_json=as_json,
+            include_subagents=include_subagents,
         )
 
     if not source.is_local and target.is_local:
@@ -285,6 +291,7 @@ def transfer_sessions(
             remote_bin=validated_bin,
             dry_run=dry_run,
             as_json=as_json,
+            include_subagents=include_subagents,
         )
 
     return _transfer_remote_to_remote(
@@ -302,6 +309,7 @@ def transfer_sessions(
         remote_bin=validated_bin,
         dry_run=dry_run,
         as_json=as_json,
+        include_subagents=include_subagents,
     )
 
 
@@ -320,6 +328,7 @@ def _transfer_local_to_local(
     allow_live: bool,
     no_backup: bool,
     dry_run: bool,
+    include_subagents: bool = True,
 ) -> TransferResult:
     r_fd, w_fd = os.pipe()
     producer_exc: list[BaseException] = []
@@ -335,6 +344,7 @@ def _transfer_local_to_local(
                     export_all=export_all,
                     output_stream=write_stream,
                     manifest_only=dry_run,
+                    include_subagents=include_subagents,
                 )
             except BaseException as exc:
                 producer_exc.append(exc)
@@ -397,6 +407,7 @@ def _transfer_local_to_remote(
     remote_bin: str,
     dry_run: bool,
     as_json: bool,
+    include_subagents: bool = True,
 ) -> TransferResult:
     import_cmd = build_remote_import_command(
         target.store,
@@ -436,6 +447,7 @@ def _transfer_local_to_remote(
             export_all=export_all,
             output_stream=consumer.stdin,
             manifest_only=dry_run,
+            include_subagents=include_subagents,
         )
     except BrokenPipeError:
         pass
@@ -497,6 +509,7 @@ def _transfer_remote_to_local(
     remote_bin: str,
     dry_run: bool,
     as_json: bool = False,
+    include_subagents: bool = True,
 ) -> TransferResult:
     export_cmd = build_remote_export_command(
         source.store,
@@ -504,6 +517,7 @@ def _transfer_remote_to_local(
         session_ids=session_ids,
         export_all=export_all,
         manifest_only=dry_run,
+        include_subagents=include_subagents,
     )
     progress_out = None if as_json else sys.stderr
     if progress_out is not None:
@@ -595,6 +609,7 @@ def _transfer_remote_to_remote(
     remote_bin: str,
     dry_run: bool,
     as_json: bool,
+    include_subagents: bool = True,
 ) -> TransferResult:
     export_cmd = build_remote_export_command(
         source.store,
@@ -602,6 +617,7 @@ def _transfer_remote_to_remote(
         session_ids=session_ids,
         export_all=export_all,
         manifest_only=dry_run,
+        include_subagents=include_subagents,
     )
     import_cmd = build_remote_import_command(
         target.store,

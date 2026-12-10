@@ -1207,3 +1207,40 @@ def test_manifest_only_fast_dry_run_bundle_and_apply_guard(tmp_path: Path) -> No
         manifest_only=True,
     )
     assert "--manifest-only" in shlex.split(cmd_dry)
+
+
+def test_export_and_transfer_no_subagents_option(tmp_path: Path) -> None:
+    src_paths = _make_store_paths(tmp_path / "src_nosub")
+    dst_paths = _make_store_paths(tmp_path / "dst_nosub")
+    root_cid = "81000000-0000-4000-8000-000000000001"
+    sub_cid = "81000000-0000-4000-8000-000000000002"
+    _seed_rich_session(
+        src_paths.cli_dir,
+        store=StoreKind.CLI,
+        root_cid=root_cid,
+        sub_cid=sub_cid,
+        title="Root Only Export",
+    )
+
+    bundle_path = tmp_path / "root_only.tar.gz"
+    exp = export_sessions(
+        src_paths,
+        StoreKind.CLI,
+        output_path=bundle_path,
+        session_ids={root_cid},
+        include_subagents=False,
+    )
+    assert exp.session_count == 1
+    assert exp.total_nodes == 1
+
+    res = import_bundle(bundle_path, dst_paths, StoreKind.DESKTOP, dry_run=False)
+    assert res.succeeded is True
+    assert res.applied_count == 1
+    assert len(res.plan.actions[0].source_tree.descendants) == 0
+
+    cmd = build_remote_export_command(
+        StoreKind.DESKTOP,
+        session_ids=[root_cid],
+        include_subagents=False,
+    )
+    assert "--no-subagents" in shlex.split(cmd)

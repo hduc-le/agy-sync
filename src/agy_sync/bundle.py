@@ -531,6 +531,7 @@ def export_sessions(
     export_all: bool = False,
     output_stream: IO[bytes] | None = None,
     manifest_only: bool = False,
+    include_subagents: bool = True,
 ) -> ExportResult:
     """Export selected sessions from a store into a portable, integrity-checked .tar.gz bundle.
 
@@ -569,7 +570,8 @@ def export_sessions(
             root_entry: dict[str, Any] | None = None
             subagent_entries: list[dict[str, Any]] = []
 
-            for session in tree.all_sessions():
+            sessions_to_export = tree.all_sessions() if include_subagents else (tree.root,)
+            for session in sessions_to_export:
                 total_nodes += 1
                 cid = session.session_id
                 raw_summary_rel: str | None = None
@@ -611,7 +613,9 @@ def export_sessions(
                 {
                     "root": root_entry,
                     "subagents": subagent_entries,
-                    "parent_edges": [[c, p] for c, p in tree.parent_edges],
+                    "parent_edges": (
+                        [[c, p] for c, p in tree.parent_edges] if include_subagents else []
+                    ),
                     "workspace_uris": list(tree.root.workspace_uris),
                 }
             )
@@ -648,7 +652,7 @@ def export_sessions(
             with tarfile.open(
                 fileobj=cast(IO[bytes], counting),
                 mode="w|gz",
-                compresslevel=1,
+                compresslevel=6,
             ) as tf:
                 tf.add(manifest_path, arcname="manifest.json", recursive=False)
                 for rel in sorted(files_map):
@@ -667,7 +671,7 @@ def export_sessions(
             os.close(fd)
             tmp_tar = Path(tmp_name)
             try:
-                with tarfile.open(tmp_tar, mode="w:gz", compresslevel=1) as tf:
+                with tarfile.open(tmp_tar, mode="w:gz", compresslevel=6) as tf:
                     tf.add(manifest_path, arcname="manifest.json", recursive=False)
                     for rel in sorted(files_map):
                         tf.add(staging_dir / rel, arcname=rel, recursive=False)

@@ -233,6 +233,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Export only manifest.json metadata (for fast dry-run planning without copying DBs)",
     )
     p_export.add_argument(
+        "--no-subagents",
+        action="store_true",
+        help="Export only root session(s) without child subagent conversations",
+    )
+    p_export.add_argument(
         "-o",
         "--output",
         required=True,
@@ -351,6 +356,11 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         dest="export_all",
         help="Transfer all native root conversations from the source endpoint",
+    )
+    p_transfer.add_argument(
+        "--no-subagents",
+        action="store_true",
+        help="Transfer only root session(s) without child subagent conversations",
     )
     p_transfer.add_argument(
         "-p",
@@ -928,6 +938,7 @@ def _cmd_export(args: argparse.Namespace) -> int:
         session_ids=session_filter,
         export_all=bool(args.export_all),
         manifest_only=bool(args.manifest_only),
+        include_subagents=not bool(args.no_subagents),
     )
 
     streaming = str(args.output) == "-"
@@ -991,6 +1002,7 @@ def _cmd_transfer(args: argparse.Namespace) -> int:
         remote_bin=args.remote_bin,
         dry_run=dry_run,
         as_json=bool(args.as_json),
+        include_subagents=not bool(args.no_subagents),
     )
 
     if transfer_res.error:
