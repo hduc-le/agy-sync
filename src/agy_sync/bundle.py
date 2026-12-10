@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import json
 import os
@@ -649,11 +650,14 @@ def export_sessions(
         if out_str == "-":
             raw_stream = output_stream if output_stream is not None else sys.stdout.buffer
             counting = _CountingStream(raw_stream)
-            with tarfile.open(
-                fileobj=cast(IO[bytes], counting),
-                mode="w|gz",
-                compresslevel=6,
-            ) as tf:
+            with (
+                gzip.GzipFile(
+                    fileobj=cast(IO[bytes], counting),
+                    mode="wb",
+                    compresslevel=6,
+                ) as gz,
+                tarfile.open(fileobj=cast(IO[bytes], gz), mode="w|") as tf,
+            ):
                 tf.add(manifest_path, arcname="manifest.json", recursive=False)
                 for rel in sorted(files_map):
                     tf.add(staging_dir / rel, arcname=rel, recursive=False)
