@@ -180,6 +180,47 @@ agy-sync sync --direction cli-to-desktop --force --apply
 agy-sync plan --cli-dir /path/to/antigravity-cli --app-dir /path/to/antigravity --config-dir /path/to/config
 ```
 
+### Cross-Machine Sync: Portable Bundles & Direct SSH Transfer
+
+Move conversations safely between machines (`local <-> h2`, `h2 <-> h1`, macOS <-> Linux) with full SHA-256 verification, WAL-safe SQLite backups, cross-OS brain path rewriting, and workspace prefix remapping:
+
+**1. Direct cross-machine SSH transfer (zero temp files on disk, dry-run by default):**
+
+```bash
+# Preview transferring a session from remote host h2 (CLI) to local Desktop
+agy-sync transfer --from h2:cli --to local:desktop -s <uuid-or-prefix> \
+  --map-workspace /home/alice/project=/Users/alice/wspace/project
+
+# Apply the transfer (add --live-rpc if Antigravity Desktop is currently open)
+agy-sync transfer --from h2:cli --to local:desktop -s <uuid-or-prefix> \
+  --map-workspace /home/alice/project=/Users/alice/wspace/project --apply --live-rpc
+
+# Transfer directly between two remote SSH hosts (h2 -> h1)
+agy-sync transfer --from h2:cli --to h1:cli --all --apply
+
+# Specify a custom remote agy-sync path if not on default non-interactive SSH PATH
+agy-sync transfer --from h2:cli --to local:cli -s <uuid> --remote-bin ~/.local/bin/agy-sync --apply
+```
+
+**2. Portable `.tar.gz` bundles (offline transfer, archival, or piping over SSH manually):**
+
+```bash
+# Export specific session(s) or all sessions (strictly read-only on source store)
+agy-sync export --from cli -s <uuid-or-prefix> -o session-bundle.tar.gz
+agy-sync export --from desktop --all -o desktop-backup.tar.gz
+
+# Preview import on another machine (validates tar security + SHA-256 checksums, zero writes)
+agy-sync import session-bundle.tar.gz --to desktop \
+  --map-workspace /home/alice/project=/Users/alice/wspace/project
+
+# Apply import (idempotent: re-importing updates the same target UUID in place)
+agy-sync import session-bundle.tar.gz --to desktop \
+  --map-workspace /home/alice/project=/Users/alice/wspace/project --apply
+
+# Or import as a brand-new standalone session with fresh random UUIDv4s
+agy-sync import session-bundle.tar.gz --to cli --as-new --apply
+```
+
 ---
 
 ## CLI Reference
@@ -190,20 +231,29 @@ agy-sync plan --cli-dir /path/to/antigravity-cli --app-dir /path/to/antigravity 
 | `agy-sync status` | Show store paths, daemon status, session counts, and ledger summary | No |
 | `agy-sync projects` | List discovered Desktop projects and workspace paths | No |
 | `agy-sync plan` | Compute and display the sync plan | No |
-| `agy-sync sync` | Plan or execute sync (defaults to `--dry-run`) | Only with `--apply` |
+| `agy-sync sync` | Plan or execute local CLI ↔ Desktop sync (defaults to `--dry-run`) | Only with `--apply` |
+| `agy-sync export` | Export selected sessions into a checksummed `.tar.gz` bundle (or `-` stdout) | Output file only (read-only on store) |
+| `agy-sync import` | Validate and import a `.tar.gz` bundle (or `-` stdin) into a local store | Only with `--apply` |
+| `agy-sync transfer` | Stream conversations directly across local/SSH `<host>:<store>` endpoints | Only with `--apply` |
 
 | Flag | Applies to | Description |
 | :--- | :--- | :--- |
 | `-d, --direction {cli-to-desktop,desktop-to-cli,both}` | `tui`, `plan`, `sync` | Sync direction (default: `both`) |
-| `-s, --session <uuid>` | `plan`, `sync` | Filter to specific root conversation UUID or unambiguous prefix; repeatable |
-| `-p, --project <id-or-name>` | `tui`, `plan`, `sync` | Override target Desktop project for `cli-to-desktop` |
-| `-n, --dry-run` | `sync` | Plan only with zero writes (default when `--apply` is omitted) |
-| `--apply` | `sync` | Execute the planned writes |
-| `--force` | `plan`, `sync` | Re-sync up-to-date mirrors or overwrite diverged mirrors |
-| `--as-new` | `plan`, `sync` | Clone targeted `--session`(s) as brand-new standalone session(s) with fresh UUIDs (requires single `--direction` and `--session`; leaves ledger untouched) |
-| `--live-rpc` | `sync` | Sync summaries to a running Desktop daemon via live RPC |
-| `--allow-live` | `sync` | Allow writing to the CLI store when a CLI daemon is active |
-| `--no-backup` | `sync` | Skip pre-write snapshots of target index files |
+| `--from {cli,desktop}` / `--from <host>:<store>` | `export`, `transfer` | Source store (`export`) or `<host>:<store>` endpoint (`transfer`) |
+| `--to {cli,desktop}` / `--to <host>:<store>` | `import`, `transfer` | Target store (`import`) or `<host>:<store>` endpoint (`transfer`) |
+| `-o, --output <file.tar.gz \| ->` | `export` | Output `.tar.gz` path, or `-` to stream archive bytes to stdout |
+| `--all` | `export`, `transfer` | Select all native root sessions in the source store |
+| `-s, --session <uuid>` | `plan`, `sync`, `export`, `transfer` | Filter to specific root conversation UUID or unambiguous prefix; repeatable |
+| `-p, --project <id-or-name>` | `tui`, `plan`, `sync`, `import`, `transfer` | Override target Desktop project |
+| `--map-workspace OLD_PREFIX=NEW_PREFIX` | `import`, `transfer` | Rewrite workspace path prefix across metadata, summaries, and steps; repeatable |
+| `-n, --dry-run` | `sync`, `import`, `transfer` | Plan only with zero writes (default when `--apply` is omitted) |
+| `--apply` | `sync`, `import`, `transfer` | Execute the planned writes |
+| `--force` | `plan`, `sync`, `import`, `transfer` | Re-sync/re-import up-to-date targets or overwrite diverged targets |
+| `--as-new` | `plan`, `sync`, `import`, `transfer` | Create brand-new standalone session(s) with fresh random UUIDv4s |
+| `--live-rpc` | `sync`, `import`, `transfer` | Register synced/imported sessions with a running Desktop daemon via live RPC |
+| `--allow-live` | `sync`, `import`, `transfer` | Allow writing to the CLI store when a CLI daemon is active |
+| `--no-backup` | `sync`, `import`, `transfer` | Skip pre-write snapshots of target index files |
+| `--remote-bin <path>` | `transfer` | Path or executable name of `agy-sync` on remote SSH hosts (default: `agy-sync`) |
 | `--json` | all | Emit machine-readable JSON output |
 | `--cli-dir`, `--app-dir` (`--desktop-dir`), `--config-dir`, `--state-file` | all | Override default paths under `~/.gemini/` |
 

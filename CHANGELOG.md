@@ -2,6 +2,13 @@
 
 All notable changes to `agy-sync` are documented in this file.
 
+## [Unreleased]
+
+### Added
+- Portable bundle export (`agy-sync export --from {cli,desktop} [-s <uuid> | --all] -o <file.tar.gz | ->`) with WAL-safe SQLite backups, recursive subagent/brain/annotation bundling, `manifest.json` metadata + per-file SHA-256 checksums, atomic archive writing, and raw stdout streaming (`-o -`).
+- Portable bundle import (`agy-sync import <file.tar.gz | -> --to {cli,desktop}`) with strict pre-extraction tar member security validation, full SHA-256 verification, deterministic cross-host UUID5 mapping (`antigravity-import:<host>:<store>:<cid>`) for idempotent re-imports, `--as-new` standalone cloning, repeatable `--map-workspace OLD_PREFIX=NEW_PREFIX` path rewriting, target Desktop project resolution, daemon safety guardrails, pre-write backups, and dry-run by default.
+- Direct cross-machine SSH transfer (`agy-sync transfer --from <host>:<store> --to <host>:<store>`) streaming export directly into import across `local -> remote`, `remote -> local`, `remote -> remote`, and `local -> local` topologies with zero intermediate bundle files, safe SSH hostname validation and argument quoting, `--remote-bin`, and dry-run previews on the target host.
+
 ## [0.4.0] - 2026-12-08
 
 ### Added

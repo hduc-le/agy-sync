@@ -103,8 +103,41 @@ class SyncLedger:
     def get_by_origin(self, origin_store: StoreKind, origin_cid: str) -> LedgerRecord | None:
         return self._records.get(f"{origin_store.value}:{origin_cid}")
 
+    def get_by_origin_key(self, origin_store_key: str, origin_cid: str) -> LedgerRecord | None:
+        return self._records.get(f"{origin_store_key}:{origin_cid}")
+
     def get_by_mirror(self, mirror_store: StoreKind, mirror_cid: str) -> LedgerRecord | None:
         return self._by_mirror.get((mirror_store.value, mirror_cid))
+
+    def record_import(
+        self,
+        *,
+        origin_store_key: str,
+        origin: SessionSummary,
+        target_store: StoreKind,
+        target_cid: str,
+        tree_root_origin_cid: str,
+        target_project_id: str,
+        target_mtime_ns: int = 0,
+    ) -> LedgerRecord:
+        rec = LedgerRecord(
+            origin_store=origin_store_key,
+            origin_cid=origin.session_id,
+            mirror_store=target_store.value,
+            mirror_cid=target_cid,
+            tree_root_origin_cid=tree_root_origin_cid,
+            target_project_id=target_project_id,
+            source_step_count=origin.step_count,
+            source_last_modified_time=origin.last_modified_time,
+            source_mtime_ns=origin.db_mtime_ns,
+            mirror_step_count=origin.step_count,
+            mirror_last_modified_time=origin.last_modified_time,
+            synced_at=datetime.now(tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            mirror_mtime_ns=target_mtime_ns,
+        )
+        self._records[rec.key] = rec
+        self._by_mirror[(rec.mirror_store, rec.mirror_cid)] = rec
+        return rec
 
     def record_sync(
         self,

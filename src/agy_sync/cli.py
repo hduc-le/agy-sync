@@ -10,6 +10,15 @@ from pathlib import Path
 from typing import Any
 
 from agy_sync import __version__
+from agy_sync.bundle import (
+    ExportResult,
+    ImportAction,
+    ImportPlan,
+    ImportResult,
+    export_sessions,
+    import_bundle,
+    parse_workspace_mapping,
+)
 from agy_sync.discovery import (
     build_session_trees,
     detect_daemons,
@@ -27,8 +36,11 @@ from agy_sync.models import (
     SyncResult,
 )
 from agy_sync.sync_engine import build_sync_plan, execute_sync_plan
+from agy_sync.transfer import parse_endpoint, transfer_sessions
 
-_SUBCOMMANDS = frozenset({"status", "projects", "plan", "sync", "tui"})
+_SUBCOMMANDS = frozenset(
+    {"status", "projects", "plan", "sync", "tui", "export", "import", "transfer"}
+)
 
 
 def _add_path_args(parser: argparse.ArgumentParser) -> None:
@@ -187,6 +199,215 @@ def _build_parser() -> argparse.ArgumentParser:
         "--project",
         default=None,
         help="Initial target Desktop project ID or name override for cli-to-desktop",
+    )
+
+    p_export = subparsers.add_parser(
+        "export",
+        help="Export conversations into a portable, checksummed .tar.gz bundle (read-only)",
+    )
+    _add_path_args(p_export)
+    p_export.add_argument(
+        "--from",
+        dest="source_store",
+        required=True,
+        choices=[s.value for s in StoreKind],
+        help="Source store to export from (cli or desktop)",
+    )
+    p_export.add_argument(
+        "-s",
+        "--session",
+        action="append",
+        default=None,
+        dest="sessions",
+        help="Root conversation UUID or unambiguous prefix to export (repeatable)",
+    )
+    p_export.add_argument(
+        "--all",
+        action="store_true",
+        dest="export_all",
+        help="Export all native root conversations in the source store",
+    )
+    p_export.add_argument(
+        "-o",
+        "--output",
+        required=True,
+        help="Output .tar.gz file path, or '-' to stream raw archive bytes to stdout",
+    )
+    p_export.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="Emit machine-readable JSON summary (written to stderr when --output -)",
+    )
+
+    p_import = subparsers.add_parser(
+        "import",
+        help="Import a portable .tar.gz bundle into a local store (dry-run by default)",
+    )
+    _add_path_args(p_import)
+    p_import.add_argument(
+        "bundle",
+        help="Input .tar.gz bundle path, or '-' to read from stdin",
+    )
+    p_import.add_argument(
+        "--to",
+        dest="target_store",
+        required=True,
+        choices=[s.value for s in StoreKind],
+        help="Target store to import into (cli or desktop)",
+    )
+    p_import.add_argument(
+        "-p",
+        "--project",
+        default=None,
+        help="Override target Desktop project ID or name",
+    )
+    p_import.add_argument(
+        "--map-workspace",
+        action="append",
+        default=None,
+        dest="map_workspaces",
+        metavar="OLD_PREFIX=NEW_PREFIX",
+        help="Rewrite workspace path prefix on import (repeatable)",
+    )
+    p_import.add_argument(
+        "--as-new",
+        action="store_true",
+        help="Import as brand-new standalone session(s) with fresh random UUIDv4s",
+    )
+    p_import.add_argument(
+        "--force",
+        action="store_true",
+        help="Re-import up-to-date sessions or overwrite diverged local targets",
+    )
+    import_mode = p_import.add_mutually_exclusive_group()
+    import_mode.add_argument(
+        "-n",
+        "--dry-run",
+        action="store_true",
+        help="Validate and plan only with zero filesystem writes (default)",
+    )
+    import_mode.add_argument(
+        "--apply",
+        action="store_true",
+        help="Apply the planned import to the target store",
+    )
+    p_import.add_argument(
+        "--live-rpc",
+        action="store_true",
+        help="When Desktop daemon is running, register imported sessions via live RPC",
+    )
+    p_import.add_argument(
+        "--allow-live",
+        action="store_true",
+        help="Allow writing to CLI store even when a CLI daemon is detected",
+    )
+    p_import.add_argument(
+        "--no-backup",
+        action="store_true",
+        help="Skip pre-write snapshots of target index databases and proto caches",
+    )
+    p_import.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="Emit machine-readable JSON output",
+    )
+
+    p_transfer = subparsers.add_parser(
+        "transfer",
+        help="Stream conversations directly across machines over SSH (dry-run by default)",
+    )
+    _add_path_args(p_transfer)
+    p_transfer.add_argument(
+        "--from",
+        dest="source_endpoint",
+        required=True,
+        metavar="HOST:STORE",
+        help="Source endpoint <host>:<store> (e.g. local:cli, h2:cli, user@host:desktop)",
+    )
+    p_transfer.add_argument(
+        "--to",
+        dest="target_endpoint",
+        required=True,
+        metavar="HOST:STORE",
+        help="Target endpoint <host>:<store> (e.g. local:desktop, h1:cli)",
+    )
+    p_transfer.add_argument(
+        "-s",
+        "--session",
+        action="append",
+        default=None,
+        dest="sessions",
+        help="Root conversation UUID or unambiguous prefix to transfer (repeatable)",
+    )
+    p_transfer.add_argument(
+        "--all",
+        action="store_true",
+        dest="export_all",
+        help="Transfer all native root conversations from the source endpoint",
+    )
+    p_transfer.add_argument(
+        "-p",
+        "--project",
+        default=None,
+        help="Override target Desktop project ID or name",
+    )
+    p_transfer.add_argument(
+        "--map-workspace",
+        action="append",
+        default=None,
+        dest="map_workspaces",
+        metavar="OLD_PREFIX=NEW_PREFIX",
+        help="Rewrite workspace path prefix on target machine (repeatable)",
+    )
+    p_transfer.add_argument(
+        "--as-new",
+        action="store_true",
+        help="Import on target as brand-new standalone session(s) with fresh random UUIDv4s",
+    )
+    p_transfer.add_argument(
+        "--force",
+        action="store_true",
+        help="Re-import up-to-date sessions or overwrite diverged targets",
+    )
+    transfer_mode = p_transfer.add_mutually_exclusive_group()
+    transfer_mode.add_argument(
+        "-n",
+        "--dry-run",
+        action="store_true",
+        help="Stream and preview exact import plan on target with zero writes (default)",
+    )
+    transfer_mode.add_argument(
+        "--apply",
+        action="store_true",
+        help="Apply the transfer on the target machine",
+    )
+    p_transfer.add_argument(
+        "--live-rpc",
+        action="store_true",
+        help="When target Desktop daemon is running, register imported sessions via live RPC",
+    )
+    p_transfer.add_argument(
+        "--allow-live",
+        action="store_true",
+        help="Allow writing to target CLI store even when a CLI daemon is detected",
+    )
+    p_transfer.add_argument(
+        "--no-backup",
+        action="store_true",
+        help="Skip pre-write snapshots on the target store",
+    )
+    p_transfer.add_argument(
+        "--remote-bin",
+        default="agy-sync",
+        help="Path or name of the agy-sync executable on remote SSH hosts (default: agy-sync)",
+    )
+    p_transfer.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="Emit machine-readable JSON output",
     )
 
     return parser
@@ -521,6 +742,267 @@ def _cmd_sync(args: argparse.Namespace) -> int:
     return 0 if result.succeeded else 1
 
 
+def _serialize_export_result(result: ExportResult) -> dict[str, Any]:
+    return {
+        "source_host": result.source_host,
+        "source_store": result.source_store.value,
+        "output_path": result.output_path,
+        "session_count": result.session_count,
+        "total_nodes": result.total_nodes,
+        "file_count": result.file_count,
+        "bytes_written": result.bytes_written,
+        "session_ids": list(result.session_ids),
+    }
+
+
+def _serialize_import_action(action: ImportAction) -> dict[str, Any]:
+    return {
+        "kind": action.kind.value,
+        "source_host": action.source_host,
+        "source_store": action.source_store.value,
+        "target_store": action.target_store.value,
+        "source_session_id": action.source_session_id,
+        "target_session_id": action.target_session_id,
+        "title": action.title,
+        "step_count": action.source_tree.root.step_count,
+        "descendant_count": len(action.source_tree.descendants),
+        "workspace_uris": list(action.source_tree.root.workspace_uris),
+        "target_project_id": action.target_project_id,
+        "target_project_name": action.target_project_name,
+        "is_clone": action.is_clone,
+        "reason": action.reason,
+        "warnings": list(action.warnings),
+    }
+
+
+def _serialize_import_plan(plan: ImportPlan) -> dict[str, Any]:
+    return {
+        "source_host": plan.source_host,
+        "source_store": plan.source_store.value,
+        "source_store_dir": plan.source_store_dir,
+        "target_store": plan.target_store.value,
+        "paths": {
+            "cli_dir": str(plan.paths.cli_dir),
+            "app_dir": str(plan.paths.app_dir),
+            "config_dir": str(plan.paths.config_dir),
+            "state_file": str(plan.paths.resolved_state_file()),
+        },
+        "daemons": {
+            "cli_running": plan.daemon_status.cli_running,
+            "desktop_running": plan.daemon_status.desktop_running,
+        },
+        "workspace_mappings": [
+            {"old_prefix": old, "new_prefix": new} for old, new in plan.workspace_mappings
+        ],
+        "summary": {
+            "create": plan.create_count,
+            "update": plan.update_count,
+            "up_to_date": plan.up_to_date_count,
+            "conflict": plan.conflict_count,
+            "skip": plan.skip_count,
+            "total": len(plan.actions),
+        },
+        "warnings": list(plan.warnings),
+        "actions": [_serialize_import_action(a) for a in plan.actions],
+    }
+
+
+def _serialize_import_result(result: ImportResult) -> dict[str, Any]:
+    return {
+        "dry_run": result.dry_run,
+        "succeeded": result.succeeded,
+        "blocked_reason": result.blocked_reason,
+        "applied_count": result.applied_count,
+        "failed_count": result.failed_count,
+        "plan": _serialize_import_plan(result.plan),
+        "outcomes": [
+            {
+                "source_session_id": o.action.source_session_id,
+                "target_session_id": o.action.target_session_id,
+                "kind": o.action.kind.value,
+                "is_clone": o.action.is_clone,
+                "applied": o.applied,
+                "success": o.success,
+                "bytes_written": o.bytes_written,
+                "error": o.error,
+            }
+            for o in result.outcomes
+        ],
+    }
+
+
+def _print_import_plan(plan: ImportPlan, *, dry_run: bool) -> None:
+    mode_label = "DRY-RUN (read-only, zero writes)" if dry_run else "APPLY"
+    print(
+        f"agy-sync import [{mode_label}] "
+        f"{plan.source_host}:{plan.source_store.value} -> local:{plan.target_store.value}"
+    )
+    print(
+        f"Daemons: desktop={'running' if plan.daemon_status.desktop_running else 'stopped'}, "
+        f"cli={'running' if plan.daemon_status.cli_running else 'stopped'}"
+    )
+    print(
+        f"Summary: create={plan.create_count}, update={plan.update_count}, "
+        f"up-to-date={plan.up_to_date_count}, conflict={plan.conflict_count}, "
+        f"skip={plan.skip_count}"
+    )
+
+    for warning in plan.warnings:
+        print(f"WARNING: {warning}")
+
+    if not plan.actions:
+        print("No sessions in bundle.")
+        return
+
+    print("")
+    for action in plan.actions:
+        route = f"{action.source_store.value} -> {action.target_store.value}"
+        tag = action.kind.value.upper()
+        desc_str = (
+            f" (+{len(action.source_tree.descendants)} subagents)"
+            if action.source_tree.descendants
+            else ""
+        )
+        proj_str = (
+            f" project={action.target_project_name or action.target_project_id}"
+            if action.target_project_id
+            else ""
+        )
+        title_short = _format_title(action.title)
+        src_short = action.source_session_id[:8]
+        dst_short = action.target_session_id[:8]
+        clone_str = " [clone]" if action.is_clone else ""
+        print(
+            f"  [{tag:10s}] {route:14s} {src_short} -> {dst_short}{clone_str} "
+            f"steps={action.source_tree.root.step_count}{desc_str}{proj_str} | {title_short}"
+        )
+        if action.kind in (ActionKind.CONFLICT, ActionKind.SKIP) or action.warnings:
+            print(f"               reason: {action.reason}")
+            for w in action.warnings:
+                print(f"               warning: {w}")
+
+
+def _render_import_result(result: ImportResult, *, as_json: bool) -> int:
+    if as_json:
+        print(json.dumps(_serialize_import_result(result), indent=2))
+        return 0 if result.succeeded else 1
+
+    _print_import_plan(result.plan, dry_run=result.dry_run)
+    if result.dry_run:
+        if result.plan.has_changes:
+            print(
+                "\nDry-run complete (zero files written). "
+                "Re-run with --apply to execute."
+            )
+        else:
+            print("\nDry-run complete. Nothing to import.")
+        return 0
+
+    if result.blocked_reason:
+        print(f"\nBLOCKED: {result.blocked_reason}", file=sys.stderr)
+        return 1
+
+    print(f"\nImported: {result.applied_count} succeeded, {result.failed_count} failed.")
+    for outcome in result.outcomes:
+        if not outcome.success:
+            print(
+                f"  ERROR {outcome.action.source_session_id}: {outcome.error}",
+                file=sys.stderr,
+            )
+    return 0 if result.succeeded else 1
+
+
+def _cmd_export(args: argparse.Namespace) -> int:
+    paths = _resolve_paths(args)
+    source_store = StoreKind(args.source_store)
+    session_filter = set(args.sessions) if args.sessions else None
+    result = export_sessions(
+        paths,
+        source_store,
+        output_path=args.output,
+        session_ids=session_filter,
+        export_all=bool(args.export_all),
+    )
+
+    streaming = str(args.output) == "-"
+    status_stream = sys.stderr if streaming else sys.stdout
+
+    if args.as_json:
+        print(json.dumps(_serialize_export_result(result), indent=2), file=status_stream)
+        return 0
+
+    print(
+        f"Exported {result.session_count} session(s) ({result.total_nodes} node(s), "
+        f"{result.file_count} file(s), {result.bytes_written} bytes) "
+        f"from {result.source_host}:{result.source_store.value} -> {result.output_path}",
+        file=status_stream,
+    )
+    return 0
+
+
+def _cmd_import(args: argparse.Namespace) -> int:
+    paths = _resolve_paths(args)
+    target_store = StoreKind(args.target_store)
+    dry_run = not bool(args.apply)
+    workspace_mappings = [parse_workspace_mapping(spec) for spec in (args.map_workspaces or ())]
+
+    result = import_bundle(
+        args.bundle,
+        paths,
+        target_store,
+        project_override=args.project,
+        workspace_mappings=workspace_mappings,
+        as_new=bool(args.as_new),
+        force=bool(args.force),
+        dry_run=dry_run,
+        live_rpc=bool(args.live_rpc),
+        allow_live=bool(args.allow_live),
+        backup=not bool(args.no_backup),
+    )
+    return _render_import_result(result, as_json=bool(args.as_json))
+
+
+def _cmd_transfer(args: argparse.Namespace) -> int:
+    paths = _resolve_paths(args)
+    source = parse_endpoint(args.source_endpoint)
+    target = parse_endpoint(args.target_endpoint)
+    dry_run = not bool(args.apply)
+    workspace_mappings = [parse_workspace_mapping(spec) for spec in (args.map_workspaces or ())]
+
+    transfer_res = transfer_sessions(
+        source,
+        target,
+        paths=paths,
+        session_ids=args.sessions,
+        export_all=bool(args.export_all),
+        project_override=args.project,
+        workspace_mappings=workspace_mappings,
+        as_new=bool(args.as_new),
+        force=bool(args.force),
+        live_rpc=bool(args.live_rpc),
+        allow_live=bool(args.allow_live),
+        no_backup=bool(args.no_backup),
+        remote_bin=args.remote_bin,
+        dry_run=dry_run,
+        as_json=bool(args.as_json),
+    )
+
+    if transfer_res.error:
+        if transfer_res.stdout:
+            sys.stdout.write(transfer_res.stdout)
+        print(f"Error: {transfer_res.error}", file=sys.stderr)
+        return transfer_res.returncode or 1
+
+    if transfer_res.import_result is not None:
+        return _render_import_result(transfer_res.import_result, as_json=bool(args.as_json))
+
+    if transfer_res.stdout:
+        sys.stdout.write(transfer_res.stdout)
+    if transfer_res.stderr and not transfer_res.succeeded:
+        sys.stderr.write(transfer_res.stderr)
+    return transfer_res.returncode
+
+
 def _cmd_tui(args: argparse.Namespace) -> int:
     from agy_sync.tui import run_tui
 
@@ -559,6 +1041,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _cmd_sync(args)
         if args.command == "tui":
             return _cmd_tui(args)
+        if args.command == "export":
+            return _cmd_export(args)
+        if args.command == "import":
+            return _cmd_import(args)
+        if args.command == "transfer":
+            return _cmd_transfer(args)
         parser.print_help()
         return 0
     except ValueError as exc:
