@@ -68,6 +68,7 @@ Run `agy-sync` directly in an interactive terminal (or explicitly `agy-sync tui`
 ```bash
 agy-sync
 agy-sync tui --direction cli-to-desktop
+agy-sync tui --from login:desktop --to local:desktop
 ```
 
 The TUI opens in read-only browse mode with zero writes until you confirm in the Apply modal (`x` → `y`). It works over SSH on Linux servers as well as macOS and Windows, adapting automatically between side-by-side split pane (`width >= 106`) and compact stacked layout (`80x24`).
@@ -80,8 +81,9 @@ The TUI opens in read-only browse mode with zero writes until you confirm in the
 | `f` or `Tab` | Cycle filter: `All` / `Actionable` / `Back-sync` / `Synced` |
 | `/` | Live search by title, UUID, project, or workspace |
 | `p` | Open Desktop Project Picker override |
+| `t` | Open Remote SSH Transfer Endpoint Picker (`~/.ssh/config` + `local`) |
 | `d` or `Enter` | Dry-Run Preview modal (zero writes) |
-| `x` | Confirm Apply modal (toggles: `l` Live RPC, `w` Allow Live CLI, `F` Force, `b` Backup) |
+| `x` | Confirm Apply modal (toggles: `l` Live RPC, `w` Allow Live CLI, `F` Force, `c` Clone new, `s` Subagents in remote mode, `b` Backup) |
 | `r` | Refresh stores, daemon status, and sync plan |
 | `?` / `q` | Help overlay / Quit |
 

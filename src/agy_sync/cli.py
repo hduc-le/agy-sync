@@ -200,6 +200,20 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Initial target Desktop project ID or name override for cli-to-desktop",
     )
+    p_tui.add_argument(
+        "--from",
+        dest="remote_source",
+        default=None,
+        metavar="HOST:STORE",
+        help="Optional initial remote transfer source endpoint (e.g. login:desktop)",
+    )
+    p_tui.add_argument(
+        "--to",
+        dest="remote_target",
+        default=None,
+        metavar="HOST:STORE",
+        help="Optional initial remote transfer target endpoint (e.g. local:desktop)",
+    )
 
     p_export = subparsers.add_parser(
         "export",
@@ -1026,6 +1040,17 @@ def _cmd_tui(args: argparse.Namespace) -> int:
 
     paths = _resolve_paths(args)
     direction = Direction(args.direction)
+    if bool(args.remote_source) != bool(args.remote_target):
+        print("Error: --from and --to must both be specified for remote TUI mode", file=sys.stderr)
+        return 2
+    if args.remote_source and args.remote_target:
+        return run_tui(
+            paths,
+            direction=direction,
+            project_override=args.project,
+            remote_source=parse_endpoint(args.remote_source),
+            remote_target=parse_endpoint(args.remote_target),
+        )
     return run_tui(paths, direction=direction, project_override=args.project)
 
 
