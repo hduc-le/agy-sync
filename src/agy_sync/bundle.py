@@ -370,20 +370,25 @@ def _deserialize_session_summary(
     source_store: StoreKind,
     extract_dir: Path,
     workspace_mappings: Sequence[tuple[str, str]],
+    manifest_only: bool = False,
 ) -> SessionSummary:
     cid = _validate_session_id(str(data.get("session_id") or "").strip())
 
-    db_path = _resolve_safe_rel_path(extract_dir, f"conversations/{cid}.db")
-    if not db_path.is_file():
-        raise BundleError(f"Bundled conversation database is missing: conversations/{cid}.db")
-
+    db_path: Path | None = None
+    db_mtime_ns = 0
     raw_summary: bytes | None = None
-    raw_summary_file = data.get("raw_summary_file")
-    if isinstance(raw_summary_file, str) and raw_summary_file.strip():
-        rs_path = _resolve_safe_rel_path(extract_dir, raw_summary_file)
-        if not rs_path.is_file():
-            raise BundleError(f"Bundled raw_summary file is missing: {raw_summary_file}")
-        raw_summary = rs_path.read_bytes()
+    if not manifest_only:
+        db_path = _resolve_safe_rel_path(extract_dir, f"conversations/{cid}.db")
+        if not db_path.is_file():
+            raise BundleError(f"Bundled conversation database is missing: conversations/{cid}.db")
+        db_mtime_ns = db_path.stat().st_mtime_ns
+
+        raw_summary_file = data.get("raw_summary_file")
+        if isinstance(raw_summary_file, str) and raw_summary_file.strip():
+            rs_path = _resolve_safe_rel_path(extract_dir, raw_summary_file)
+            if not rs_path.is_file():
+                raise BundleError(f"Bundled raw_summary file is missing: {raw_summary_file}")
+            raw_summary = rs_path.read_bytes()
 
     raw_uris = data.get("workspace_uris")
     uris_list = (
@@ -412,7 +417,7 @@ def _deserialize_session_summary(
         parent_conversation_id=parent_cid,
         raw_summary=raw_summary,
         db_path=db_path,
-        db_mtime_ns=db_path.stat().st_mtime_ns,
+        db_mtime_ns=db_mtime_ns,
         is_subagent=bool(data.get("is_subagent", False)),
         preview=str(data.get("preview") or ""),
         last_modified_time=str(data.get("last_modified_time") or ""),
@@ -525,6 +530,7 @@ def export_sessions(
     session_ids: set[str] | None = None,
     export_all: bool = False,
     output_stream: IO[bytes] | None = None,
+    manifest_only: bool = False,
 ) -> ExportResult:
     """Export selected sessions from a store into a portable, integrity-checked .tar.gz bundle.
 
@@ -566,27 +572,28 @@ def export_sessions(
             for session in tree.all_sessions():
                 total_nodes += 1
                 cid = session.session_id
-                src_db = session.db_path or (src_dir / "conversations" / f"{cid}.db")
-                if not src_db.is_file():
-                    raise BundleError(f"Source conversation database missing: {src_db}")
-
-                dst_db = staging_dir / "conversations" / f"{cid}.db"
-                backup_database(src_db, dst_db, verify_integrity=True)
-
-                src_brain = src_dir / "brain" / cid
-                if src_brain.is_dir() and not src_brain.is_symlink():
-                    _copy_brain_dir(src_brain, staging_dir / "brain" / cid)
-
-                src_ann = src_dir / "annotations" / f"{cid}.pbtxt"
-                if src_ann.is_file() and not src_ann.is_symlink():
-                    dst_ann = staging_dir / "annotations" / f"{cid}.pbtxt"
-                    dst_ann.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(src_ann, dst_ann)
-
                 raw_summary_rel: str | None = None
-                if session.raw_summary is not None:
-                    raw_summary_rel = f"raw_summaries/{cid}.pb"
-                    atomic_write_bytes(staging_dir / raw_summary_rel, session.raw_summary)
+                if not manifest_only:
+                    src_db = session.db_path or (src_dir / "conversations" / f"{cid}.db")
+                    if not src_db.is_file():
+                        raise BundleError(f"Source conversation database missing: {src_db}")
+
+                    dst_db = staging_dir / "conversations" / f"{cid}.db"
+                    backup_database(src_db, dst_db, verify_integrity=True)
+
+                    src_brain = src_dir / "brain" / cid
+                    if src_brain.is_dir() and not src_brain.is_symlink():
+                        _copy_brain_dir(src_brain, staging_dir / "brain" / cid)
+
+                    src_ann = src_dir / "annotations" / f"{cid}.pbtxt"
+                    if src_ann.is_file() and not src_ann.is_symlink():
+                        dst_ann = staging_dir / "annotations" / f"{cid}.pbtxt"
+                        dst_ann.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(src_ann, dst_ann)
+
+                    if session.raw_summary is not None:
+                        raw_summary_rel = f"raw_summaries/{cid}.pb"
+                        atomic_write_bytes(staging_dir / raw_summary_rel, session.raw_summary)
 
                 serialized = _serialize_session_summary(
                     session,
@@ -622,6 +629,7 @@ def export_sessions(
 
         manifest = {
             "version": BUNDLE_VERSION,
+            "manifest_only": manifest_only,
             "created_at": datetime.now(tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "source_host": source_host,
             "source_store": source_store.value,
@@ -894,6 +902,7 @@ def _plan_import_from_extracted(
             source_store=source_store,
             extract_dir=extract_dir,
             workspace_mappings=workspace_mappings,
+            manifest_only=bool(manifest.get("manifest_only", False)),
         )
         raw_subs = entry.get("subagents") or []
         if not isinstance(raw_subs, list):
@@ -904,6 +913,7 @@ def _plan_import_from_extracted(
                 source_store=source_store,
                 extract_dir=extract_dir,
                 workspace_mappings=workspace_mappings,
+                manifest_only=bool(manifest.get("manifest_only", False)),
             )
             for sub in raw_subs
             if isinstance(sub, dict)
@@ -1099,6 +1109,11 @@ def import_bundle(
 
         if dry_run:
             return ImportResult(plan=plan, dry_run=True, outcomes=())
+
+        if bool(manifest.get("manifest_only", False)):
+            raise BundleError(
+                "Cannot --apply a manifest-only dry-run bundle; re-export without --manifest-only."
+            )
 
         writable = [a for a in plan.actions if a.needs_write]
         if not writable:

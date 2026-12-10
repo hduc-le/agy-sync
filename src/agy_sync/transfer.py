@@ -102,6 +102,7 @@ def build_remote_export_command(
     remote_bin: str = "agy-sync",
     session_ids: Sequence[str] | None = None,
     export_all: bool = False,
+    manifest_only: bool = False,
 ) -> str:
     """Build a safely shell-quoted remote 'agy-sync export ... -o -' command string."""
     argv: list[str] = [validate_remote_bin(remote_bin), "export", "--from", store.value]
@@ -110,6 +111,8 @@ def build_remote_export_command(
     elif session_ids:
         for sid in session_ids:
             argv.extend(["-s", sid])
+    if manifest_only:
+        argv.append("--manifest-only")
     argv.extend(["-o", "-"])
     return shlex.join(argv)
 
@@ -331,6 +334,7 @@ def _transfer_local_to_local(
                     session_ids=session_ids,
                     export_all=export_all,
                     output_stream=write_stream,
+                    manifest_only=dry_run,
                 )
             except BaseException as exc:
                 producer_exc.append(exc)
@@ -431,6 +435,7 @@ def _transfer_local_to_remote(
             session_ids=session_ids,
             export_all=export_all,
             output_stream=consumer.stdin,
+            manifest_only=dry_run,
         )
     except BrokenPipeError:
         pass
@@ -498,6 +503,7 @@ def _transfer_remote_to_local(
         remote_bin=remote_bin,
         session_ids=session_ids,
         export_all=export_all,
+        manifest_only=dry_run,
     )
     progress_out = None if as_json else sys.stderr
     if progress_out is not None:
@@ -595,6 +601,7 @@ def _transfer_remote_to_remote(
         remote_bin=remote_bin,
         session_ids=session_ids,
         export_all=export_all,
+        manifest_only=dry_run,
     )
     import_cmd = build_remote_import_command(
         target.store,

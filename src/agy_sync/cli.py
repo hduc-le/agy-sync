@@ -228,6 +228,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Export all native root conversations in the source store",
     )
     p_export.add_argument(
+        "--manifest-only",
+        action="store_true",
+        help="Export only manifest.json metadata (for fast dry-run planning without copying DBs)",
+    )
+    p_export.add_argument(
         "-o",
         "--output",
         required=True,
@@ -922,6 +927,7 @@ def _cmd_export(args: argparse.Namespace) -> int:
         output_path=args.output,
         session_ids=session_filter,
         export_all=bool(args.export_all),
+        manifest_only=bool(args.manifest_only),
     )
 
     streaming = str(args.output) == "-"
