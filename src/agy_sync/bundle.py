@@ -637,7 +637,11 @@ def export_sessions(
         if out_str == "-":
             raw_stream = output_stream if output_stream is not None else sys.stdout.buffer
             counting = _CountingStream(raw_stream)
-            with tarfile.open(fileobj=cast(IO[bytes], counting), mode="w|gz") as tf:
+            with tarfile.open(
+                fileobj=cast(IO[bytes], counting),
+                mode="w|gz",
+                compresslevel=1,
+            ) as tf:
                 tf.add(manifest_path, arcname="manifest.json", recursive=False)
                 for rel in sorted(files_map):
                     tf.add(staging_dir / rel, arcname=rel, recursive=False)
@@ -655,7 +659,7 @@ def export_sessions(
             os.close(fd)
             tmp_tar = Path(tmp_name)
             try:
-                with tarfile.open(tmp_tar, mode="w:gz") as tf:
+                with tarfile.open(tmp_tar, mode="w:gz", compresslevel=1) as tf:
                     tf.add(manifest_path, arcname="manifest.json", recursive=False)
                     for rel in sorted(files_map):
                         tf.add(staging_dir / rel, arcname=rel, recursive=False)
@@ -1003,6 +1007,40 @@ def _plan_import_from_extracted(
     )
 
 
+def _copy_stream_with_progress(
+    in_stream: IO[bytes],
+    out_path: Path,
+    *,
+    progress_stream: IO[str] | None = None,
+) -> int:
+    """Stream bytes from in_stream to out_path, optionally reporting MB progress to stderr."""
+    total = 0
+    last_report = 0
+    chunk_size = 256 * 1024
+    report_step = 2 * 1024 * 1024
+    is_tty = bool(progress_stream is not None and progress_stream.isatty())
+
+    with out_path.open("wb") as out_handle:
+        while True:
+            chunk = in_stream.read(chunk_size)
+            if not chunk:
+                break
+            out_handle.write(chunk)
+            total += len(chunk)
+            if progress_stream is not None and total - last_report >= report_step:
+                last_report = total
+                mb = total / (1024 * 1024)
+                end_ch = "\r" if is_tty else "\n"
+                progress_stream.write(f"Receiving bundle: {mb:.1f} MB...{end_ch}")
+                progress_stream.flush()
+
+    if progress_stream is not None and total > 0:
+        mb = total / (1024 * 1024)
+        progress_stream.write(f"Received bundle: {mb:.1f} MB. Extracting & validating...\n")
+        progress_stream.flush()
+    return total
+
+
 def import_bundle(
     bundle_path: Path | str,
     paths: StorePaths,
@@ -1017,6 +1055,7 @@ def import_bundle(
     allow_live: bool = False,
     backup: bool = True,
     input_stream: IO[bytes] | None = None,
+    progress_stream: IO[str] | None = None,
 ) -> ImportResult:
     """Validate and import a portable .tar.gz bundle into target_store (dry-run by default).
 
@@ -1032,9 +1071,12 @@ def import_bundle(
         if bundle_str == "-":
             in_stream = input_stream if input_stream is not None else sys.stdin.buffer
             tar_path = tmp_root / "stdin_bundle.tar.gz"
-            with tar_path.open("wb") as out_handle:
-                shutil.copyfileobj(in_stream, out_handle)
-            if tar_path.stat().st_size == 0:
+            received = _copy_stream_with_progress(
+                in_stream,
+                tar_path,
+                progress_stream=progress_stream,
+            )
+            if received == 0:
                 raise BundleError("Received empty bundle stream on stdin")
         else:
             tar_path = Path(bundle_str).expanduser()

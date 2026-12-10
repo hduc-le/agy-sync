@@ -6,6 +6,7 @@ import os
 import re
 import shlex
 import subprocess
+import sys
 import threading
 from collections.abc import Sequence
 from contextlib import suppress
@@ -152,9 +153,14 @@ def build_remote_import_command(
     return shlex.join(argv)
 
 
+_REMOTE_PATH_PREFIX = (
+    'PATH="$HOME/.local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH" '
+)
+
+
 def build_ssh_argv(host: str, remote_cmd: str) -> list[str]:
-    """Build the subprocess argv for ssh with '--' option termination."""
-    return ["ssh", "--", host, remote_cmd]
+    """Build the subprocess argv for ssh with '--' option termination and standard user PATH."""
+    return ["ssh", "--", host, f"{_REMOTE_PATH_PREFIX}{remote_cmd}"]
 
 
 def _looks_like_missing_binary(returncode: int, stderr_text: str, remote_bin: str) -> bool:
@@ -275,6 +281,7 @@ def transfer_sessions(
             no_backup=no_backup,
             remote_bin=validated_bin,
             dry_run=dry_run,
+            as_json=as_json,
         )
 
     return _transfer_remote_to_remote(
@@ -484,6 +491,7 @@ def _transfer_remote_to_local(
     no_backup: bool,
     remote_bin: str,
     dry_run: bool,
+    as_json: bool = False,
 ) -> TransferResult:
     export_cmd = build_remote_export_command(
         source.store,
@@ -491,6 +499,10 @@ def _transfer_remote_to_local(
         session_ids=session_ids,
         export_all=export_all,
     )
+    progress_out = None if as_json else sys.stderr
+    if progress_out is not None:
+        progress_out.write(f"Streaming export from {source.label} over SSH...\n")
+        progress_out.flush()
     producer = subprocess.Popen(
         build_ssh_argv(source.host, export_cmd),
         stdout=subprocess.PIPE,
@@ -518,6 +530,7 @@ def _transfer_remote_to_local(
             allow_live=allow_live,
             backup=not no_backup,
             input_stream=producer.stdout,
+            progress_stream=progress_out,
         )
     except BaseException as exc:
         import_exc = exc

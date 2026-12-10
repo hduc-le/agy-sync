@@ -484,7 +484,9 @@ def test_ssh_endpoint_and_command_quoting_security() -> None:
     ]
 
     argv = build_ssh_argv("h2", exp_cmd)
-    assert argv == ["ssh", "--", "h2", exp_cmd]
+    assert argv[:3] == ["ssh", "--", "h2"]
+    assert "$HOME/.local/bin" in argv[3]
+    assert argv[3].endswith(exp_cmd)
 
 
 def test_cross_host_cross_os_rewrite_and_workspace_mapping(tmp_path: Path) -> None:
